@@ -1,6 +1,6 @@
 [package]
 name = "atlas-btrfs"
-version = "26.0.2-a"
+version = "26.0.3-a"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -17,7 +17,7 @@ authors = ["Julian A. Loy"]
 test-util = []
 
 [dependencies]
-atlas-fs-core = { version = "26.0.2-a", path = "../atlas-fs-core" }
+atlas-fs-core = { version = "26.0.3-a", path = "../atlas-fs-core" }
 # zlib extents (and the compressed seed volume).
 miniz_oxide = "0.8"
 # zstd extents, and the compressed fixture images.
