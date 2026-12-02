@@ -12,7 +12,7 @@
 - The **default subvolume**, with other subvolumes shown as folders.
 - **Inline, regular, preallocated and sparse** extents.
 - **zlib, LZO** (in-house decoder) and **zstd** compression.
-- **crc32c checksums verified on every tree block**; the address and owner each block records are checked too.
+- **Checksums verified on every tree block** (crc32c, xxhash64, sha256 or blake2b); the address each block records is checked too.
 
 ## Quick start
 
@@ -39,7 +39,7 @@ for entry in batch.iter() {
 
 A node id packs the subvolume and the inode: the low 40 bits are the inode number and the bits above are the subvolume's id (0 for the default subvolume). In the default subvolume a node id is simply the inode number.
 
-Volumes that use xxhash64, sha256 or blake2b checksums mount with their blocks unverified; `Btrfs::checksums_verified` tells a caller which case it has. File data is never checked against its data checksums.
+File data is never checked against its data checksums.
 
 ## Limits
 

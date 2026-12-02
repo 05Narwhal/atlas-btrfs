@@ -290,11 +290,11 @@ fn holes_preallocation_and_huge_sparse_files() {
 }
 
 #[test]
-fn xxhash_volume_mounts_with_blocks_unverified() {
+fn xxhash_volume_mounts_and_reads() {
     let fs = mounted("tiny");
     assert_eq!(fs.info().name, "tiny");
     assert_eq!(fs.checksum_kind(), ChecksumKind::XxHash64);
-    assert!(!fs.checksums_verified());
+    assert!(fs.checksums_verified());
     assert_eq!(read_all(&fs, "hello.txt"), b"hello btrfs\n");
     assert_eq!(read_all(&fs, "text.txt"), text(10_000, 11));
     assert_eq!(

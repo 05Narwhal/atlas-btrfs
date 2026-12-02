@@ -18,6 +18,9 @@ test-util = []
 
 [dependencies]
 atlas-fs-core = { version = "26.0.3-a", path = "../atlas-fs-core" }
+# sha256 and blake2b metadata checksums (xxhash64 and crc32c are in-house).
+sha2 = { version = "0.11", default-features = false }
+blake2 = { version = "0.11", default-features = false }
 # zlib extents (and the compressed seed volume).
 miniz_oxide = "0.8"
 # zstd extents, and the compressed fixture images.

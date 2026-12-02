@@ -12,18 +12,16 @@
 //! subvolume. So in the default subvolume a node id is the inode number
 //! itself. A subvolume with an id of 2^24 or more (not reachable in practice)
 //! is left out of listings. Metadata is checked before use: every length,
-//! offset and count, the checksum of every tree block (crc32c volumes), and
+//! offset and count, the checksum of every tree block (crc32c, xxhash64,
+//! sha256 or blake2b, as the superblock says), and
 //! the address and owner each block records. The log tree is never replayed,
 //! so a volume that was not unmounted cleanly may show the state before its
 //! last changes.
 //!
 //! Not supported: more than one device, RAID0, RAID5, RAID6 and RAID10
 //! profiles, encryption, send streams, quotas (qgroups), the free-space tree
-//! (so no shading on the disk strip), extended attributes, log tree replay,
-//! zoned devices, and verifying checksums other than crc32c (xxhash64,
-//! sha256 and blake2b volumes mount with their blocks unverified; see
-//! [`Btrfs::checksums_verified`]). File data is never checked against the
-//! checksum tree.
+//! (so no shading on the disk strip), extended attributes, log tree replay
+//! and zoned devices. File data is never checked against the checksum tree.
 //!
 //! ```no_run
 //! use std::path::Path;
@@ -90,11 +88,15 @@ use atlas_fs_core::io::block::{BlockSource, MemSource, check_range};
 mod bytes;
 mod chunk;
 mod crc;
+mod csum;
 mod extent;
 mod inode;
 mod lzo;
 mod sb;
 mod tree;
+// The writer's lower half: Y4 unit B2 (space) and B3 (commit) use it.
+#[allow(dead_code)]
+mod write;
 
 // Seed inputs for the fuzz targets; `volumes()` is shared with Disk Atlas, which adds the probe heads.
 #[cfg(any(test, feature = "test-util"))]
@@ -111,8 +113,8 @@ pub mod test_image;
 mod tests;
 
 use chunk::ChunkMap;
+pub use csum::ChecksumKind;
 use inode::{FIRST_INO, Inode, dir_recs};
-pub use sb::ChecksumKind;
 use sb::{SB_OFFSETS, SB_SIZE, Superblock, TreeRoot};
 use tree::{CHUNK_ITEM, DIR_INDEX, DIR_ITEM, INODE_ITEM, Key, ROOT_ITEM, Trees};
 
@@ -250,8 +252,8 @@ fn read_superblock(source: &dyn BlockSource) -> Result<Superblock> {
     }))
 }
 
-/// Mounts the volume in `source`.
-pub fn mount(source: Arc<dyn BlockSource>) -> Result<Btrfs> {
+/// The trees of the volume in `source`: its superblock and chunk map.
+fn open_trees(source: Arc<dyn BlockSource>) -> Result<Trees> {
     let sb = read_superblock(&*source)?;
     let bootstrap = ChunkMap::from_bootstrap(&sb.sys_chunk_array, sb.devid)?;
     // The chunk tree is addressed through the bootstrap chunks; the map for
@@ -270,7 +272,13 @@ pub fn mount(source: Arc<dyn BlockSource>) -> Result<Btrfs> {
             }
         }
     }
-    let trees = Trees::new(Arc::clone(&source), sb.clone(), chunks);
+    Ok(Trees::new(source, sb, chunks))
+}
+
+/// Mounts the volume in `source`.
+pub fn mount(source: Arc<dyn BlockSource>) -> Result<Btrfs> {
+    let trees = open_trees(source)?;
+    let sb = trees.superblock().clone();
     let root_tree = sb.root;
     let mut inner = Inner {
         trees,
@@ -533,10 +541,10 @@ impl Btrfs {
         self.csum
     }
 
-    /// True when tree block checksums are verified: only crc32c volumes are.
-    /// The others mount, with their blocks taken on trust.
+    /// True when tree block checksums are verified, which they are for all
+    /// four checksum kinds.
     pub fn checksums_verified(&self) -> bool {
-        self.inner.trees.verifies()
+        true
     }
 }
 

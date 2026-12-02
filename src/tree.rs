@@ -15,8 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use super::bytes::{le32, le64, slice, u8_at, uuid_at};
 use super::chunk::ChunkMap;
-use super::crc::crc32c;
-use super::sb::{ChecksumKind, Superblock, TreeRoot};
+use super::sb::{Superblock, TreeRoot};
 use super::{bad_crc, invalid, limit, other, out_of_range};
 use atlas_fs_core::error::{CorruptKind, Corruption, Location, Result};
 use atlas_fs_core::io::block::BlockSource;
@@ -29,10 +28,13 @@ pub(super) const EXTENT_DATA: u8 = 108;
 pub(super) const ROOT_ITEM: u8 = 132;
 pub(super) const CHUNK_ITEM: u8 = 228;
 
-const HEADER: usize = 101;
-const ITEM: usize = 25;
-const PTR: usize = 33;
-const MAX_LEVEL: u8 = 7;
+/// Bytes of a tree block's header.
+pub(super) const HEADER: usize = 101;
+/// Bytes of a leaf's item header: key, data offset, data size.
+pub(super) const ITEM: usize = 25;
+/// Bytes of an internal node's child pointer: key, address, generation.
+pub(super) const PTR: usize = 33;
+pub(super) const MAX_LEVEL: u8 = 7;
 /// How many bytes of nodes the cache keeps before it starts over.
 const CACHE_BYTES: usize = 16 << 20;
 
@@ -63,17 +65,17 @@ impl Key {
 }
 
 /// One checked tree block.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct Node {
-    buf: Vec<u8>,
-    level: u8,
-    nritems: usize,
+    pub(super) buf: Vec<u8>,
+    pub(super) level: u8,
+    pub(super) nritems: usize,
 }
 
 impl Node {
-    fn parse(buf: Vec<u8>, bytenr: u64, sb: &Superblock, verify: bool) -> Result<Self> {
+    pub(super) fn parse(buf: Vec<u8>, bytenr: u64, sb: &Superblock) -> Result<Self> {
         let node_size = buf.len();
-        if verify && le32(&buf, 0)? != crc32c(slice(&buf, 0x20, node_size.saturating_sub(0x20))?) {
+        if !sb.csum.matches(&buf) {
             return Err(bad_crc("tree block", bytenr));
         }
         if uuid_at(&buf, 0x20)? != sb.header_fsid {
@@ -144,7 +146,7 @@ impl Node {
     }
 
     /// Offset in the block of entry `i`.
-    fn entry_at(&self, i: usize) -> Result<usize> {
+    pub(super) fn entry_at(&self, i: usize) -> Result<usize> {
         let entry = if self.level == 0 { ITEM } else { PTR };
         i.checked_mul(entry)
             .and_then(|n| n.checked_add(HEADER))
@@ -183,7 +185,7 @@ impl Node {
     }
 
     /// The logical address of child `i` of an internal node.
-    fn child(&self, i: usize) -> Result<u64> {
+    pub(super) fn child(&self, i: usize) -> Result<u64> {
         if i >= self.nritems || self.level == 0 {
             return Err(other("child index is past the end of the block"));
         }
@@ -192,7 +194,7 @@ impl Node {
 
     /// The first index whose key is at least `key` (or greater than it, when
     /// `after`). `len()` when there is none.
-    fn search(&self, key: &Key, after: bool) -> Result<usize> {
+    pub(super) fn search(&self, key: &Key, after: bool) -> Result<usize> {
         let (mut lo, mut hi) = (0usize, self.nritems);
         while lo < hi {
             let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
@@ -217,18 +219,15 @@ pub(super) struct Trees {
     source: Arc<dyn BlockSource>,
     chunks: ChunkMap,
     sb: Superblock,
-    verify: bool,
     cache: Mutex<Cache>,
 }
 
 impl Trees {
     pub fn new(source: Arc<dyn BlockSource>, sb: Superblock, chunks: ChunkMap) -> Self {
-        let verify = sb.csum == ChecksumKind::Crc32c;
         Self {
             source,
             chunks,
             sb,
-            verify,
             cache: Mutex::new(Cache {
                 map: HashMap::new(),
                 bytes: 0,
@@ -244,9 +243,19 @@ impl Trees {
         &self.sb
     }
 
-    /// True when block checksums are verified (crc32c volumes).
-    pub fn verifies(&self) -> bool {
-        self.verify
+    /// Forgets the cached copy of the block at `bytenr`: it is about to be
+    /// written.
+    pub fn forget(&self, bytenr: u64) {
+        if let Ok(mut cache) = self.cache.lock()
+            && let Some(node) = cache.map.remove(&bytenr)
+        {
+            cache.bytes = cache.bytes.saturating_sub(node.buf.len());
+        }
+    }
+
+    /// The length of the device in bytes.
+    pub fn device_len(&self) -> u64 {
+        self.source.len()
     }
 
     /// Reads `buf.len()` bytes at the logical address `logical`, which must
@@ -278,7 +287,7 @@ impl Trees {
                 let size = usize::try_from(self.sb.node_size).map_err(|_| other("node size"))?;
                 let mut buf = vec![0u8; size];
                 self.read_logical(bytenr, &mut buf)?;
-                let node = Arc::new(Node::parse(buf, bytenr, &self.sb, self.verify)?);
+                let node = Arc::new(Node::parse(buf, bytenr, &self.sb)?);
                 if let Ok(mut cache) = self.cache.lock() {
                     if cache.bytes.saturating_add(size) > CACHE_BYTES {
                         cache.map.clear();
@@ -304,72 +313,109 @@ impl Trees {
         Ok(node)
     }
 
-    /// Walks from the root to the leaf where `key` belongs. The leaf's index
-    /// is the first item at or after `key` (one past the end when none).
-    fn descend(&self, root: TreeRoot, key: &Key) -> Result<Vec<(Arc<Node>, usize)>> {
-        let mut path = Vec::with_capacity(8);
-        let mut node = self.read_node(root.bytenr, root.level)?;
-        loop {
-            if node.is_leaf() {
-                let at = node.search(key, false)?;
-                path.push((node, at));
-                return Ok(path);
-            }
-            if node.len() == 0 {
-                return Err(other("an internal tree block has no children"));
-            }
-            // The last child whose first key is at most `key`.
-            let at = node.search(key, true)?.saturating_sub(1);
-            let child = self.child_of(&node, at)?;
-            path.push((node, at));
-            node = child;
-        }
-    }
-
-    /// Child `at` of `node`, checked to be one level down and not empty.
-    fn child_of(&self, node: &Node, at: usize) -> Result<Arc<Node>> {
-        let below = node
-            .level
-            .checked_sub(1)
-            .ok_or_else(|| other("a leaf has no children"))?;
-        let child = self.read_node(node.child(at)?, below)?;
-        if child.len() == 0 {
-            return Err(other("a tree block below the root is empty"));
-        }
-        Ok(child)
-    }
-
     /// A cursor on the first item at or after `key`.
     pub fn seek_ge(&self, root: TreeRoot, key: Key) -> Result<Option<Cursor<'_>>> {
-        let path = self.descend(root, &key)?;
-        let mut cursor = Cursor { trees: self, path };
-        if cursor.at_end() {
-            // Everything in this leaf is before `key`: the next leaf holds
-            // the answer, if any.
-            if !cursor.step_next()? {
-                return Ok(None);
-            }
-        }
-        Ok(Some(cursor))
+        seek_ge(self, root, key)
     }
 
     /// A cursor on the last item at or before `key`.
     pub fn seek_le(&self, root: TreeRoot, key: Key) -> Result<Option<Cursor<'_>>> {
-        let path = self.descend(root, &key)?;
-        let mut cursor = Cursor { trees: self, path };
-        let exact = !cursor.at_end() && cursor.key()? == key;
-        if !exact && !cursor.step_prev()? {
-            return Ok(None);
-        }
-        Ok(Some(cursor))
+        seek_le(self, root, key)
     }
 
     /// A cursor on the item with exactly `key`.
     pub fn find(&self, root: TreeRoot, key: Key) -> Result<Option<Cursor<'_>>> {
-        match self.seek_ge(root, key)? {
-            Some(c) if c.key()? == key => Ok(Some(c)),
-            _ => Ok(None),
+        find(self, root, key)
+    }
+}
+
+/// Where tree blocks come from: the volume, or a transaction's view of it
+/// with the blocks it has written but not yet committed.
+pub(super) trait NodeSource {
+    /// The tree block at `bytenr`, which must be `level` levels above the
+    /// leaves.
+    fn node(&self, bytenr: u64, level: u8) -> Result<Arc<Node>>;
+}
+
+impl NodeSource for Trees {
+    fn node(&self, bytenr: u64, level: u8) -> Result<Arc<Node>> {
+        self.read_node(bytenr, level)
+    }
+}
+
+/// Walks from the root to the leaf where `key` belongs. The leaf's index
+/// is the first item at or after `key` (one past the end when none).
+fn descend(src: &dyn NodeSource, root: TreeRoot, key: &Key) -> Result<Vec<(Arc<Node>, usize)>> {
+    let mut path = Vec::with_capacity(8);
+    let mut node = src.node(root.bytenr, root.level)?;
+    loop {
+        if node.is_leaf() {
+            let at = node.search(key, false)?;
+            path.push((node, at));
+            return Ok(path);
         }
+        if node.len() == 0 {
+            return Err(other("an internal tree block has no children"));
+        }
+        // The last child whose first key is at most `key`.
+        let at = node.search(key, true)?.saturating_sub(1);
+        let child = child_of(src, &node, at)?;
+        path.push((node, at));
+        node = child;
+    }
+}
+
+/// Child `at` of `node`, checked to be one level down and not empty.
+fn child_of(src: &dyn NodeSource, node: &Node, at: usize) -> Result<Arc<Node>> {
+    let below = node
+        .level
+        .checked_sub(1)
+        .ok_or_else(|| other("a leaf has no children"))?;
+    let child = src.node(node.child(at)?, below)?;
+    if child.len() == 0 {
+        return Err(other("a tree block below the root is empty"));
+    }
+    Ok(child)
+}
+
+/// A cursor on the first item at or after `key`.
+pub(super) fn seek_ge(
+    src: &dyn NodeSource,
+    root: TreeRoot,
+    key: Key,
+) -> Result<Option<Cursor<'_>>> {
+    let path = descend(src, root, &key)?;
+    let mut cursor = Cursor { src, path };
+    if cursor.at_end() {
+        // Everything in this leaf is before `key`: the next leaf holds
+        // the answer, if any.
+        if !cursor.step_next()? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(cursor))
+}
+
+/// A cursor on the last item at or before `key`.
+pub(super) fn seek_le(
+    src: &dyn NodeSource,
+    root: TreeRoot,
+    key: Key,
+) -> Result<Option<Cursor<'_>>> {
+    let path = descend(src, root, &key)?;
+    let mut cursor = Cursor { src, path };
+    let exact = !cursor.at_end() && cursor.key()? == key;
+    if !exact && !cursor.step_prev()? {
+        return Ok(None);
+    }
+    Ok(Some(cursor))
+}
+
+/// A cursor on the item with exactly `key`.
+pub(super) fn find(src: &dyn NodeSource, root: TreeRoot, key: Key) -> Result<Option<Cursor<'_>>> {
+    match seek_ge(src, root, key)? {
+        Some(c) if c.key()? == key => Ok(Some(c)),
+        _ => Ok(None),
     }
 }
 
@@ -384,7 +430,7 @@ fn loops() -> atlas_fs_core::error::Error {
 
 /// A position on one item of a tree.
 pub(super) struct Cursor<'a> {
-    trees: &'a Trees,
+    src: &'a dyn NodeSource,
     /// From the root down; the last entry is the leaf and the item index in it.
     path: Vec<(Arc<Node>, usize)>,
 }
@@ -469,7 +515,7 @@ impl Cursor<'_> {
     /// From child `at` of `node` down to a leaf, along the left edge (or the
     /// right, when `last`), extending the path.
     fn descend_edge(&mut self, node: &Arc<Node>, at: usize, last: bool) -> Result<()> {
-        let mut child = self.trees.child_of(node, at)?;
+        let mut child = child_of(self.src, node, at)?;
         loop {
             let index = if last {
                 child.len().saturating_sub(1)
@@ -483,7 +529,7 @@ impl Cursor<'_> {
             if self.path.len() > usize::from(MAX_LEVEL).saturating_add(1) {
                 return Err(limit("tree depth", u64::from(MAX_LEVEL)));
             }
-            child = self.trees.child_of(&child, index)?;
+            child = child_of(self.src, &child, index)?;
         }
     }
 }

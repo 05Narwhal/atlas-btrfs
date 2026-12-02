@@ -13,10 +13,18 @@ use atlas_fs_core::error::Result;
 pub(super) const CHUNK_HEADER: usize = 48;
 pub(super) const STRIPE_LEN: usize = 32;
 
+pub(super) const TYPE_SYSTEM: u64 = 1 << 1;
+pub(super) const TYPE_METADATA: u64 = 1 << 2;
 const TYPE_RAID0: u64 = 1 << 3;
+const TYPE_RAID1: u64 = 1 << 4;
+pub(super) const TYPE_DUP: u64 = 1 << 5;
 const TYPE_RAID10: u64 = 1 << 6;
 const TYPE_RAID5: u64 = 1 << 7;
 const TYPE_RAID6: u64 = 1 << 8;
+const TYPE_RAID1C3: u64 = 1 << 9;
+const TYPE_RAID1C4: u64 = 1 << 10;
+/// Profiles that keep copies of a chunk on several devices.
+const MIRRORED_ACROSS: u64 = TYPE_RAID1 | TYPE_RAID1C3 | TYPE_RAID1C4;
 /// Profiles that spread one chunk's bytes over several devices.
 const STRIPED: u64 = TYPE_RAID0 | TYPE_RAID10 | TYPE_RAID5 | TYPE_RAID6;
 
@@ -24,13 +32,30 @@ const STRIPED: u64 = TYPE_RAID0 | TYPE_RAID10 | TYPE_RAID5 | TYPE_RAID6;
 const MAX_CHUNKS: usize = 1 << 20;
 /// The most stripes a chunk item may list.
 const MAX_STRIPES: u16 = 256;
+const NOT_WRITABLE: &str = "writing Btrfs chunks other than SINGLE and DUP on one device";
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Chunk {
     start: u64,
     len: u64,
     /// Byte offset of this chunk's data on the device.
     physical: u64,
+    /// The second copy of a DUP chunk.
+    mirror: Option<u64>,
+    /// The block group type and profile bits.
+    flags: u64,
+    /// False when a write would not keep every copy: a profile or a stripe
+    /// list this writer does not handle.
+    writable: bool,
+}
+
+/// Where the writes of one range go.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Copies {
+    /// The device offset of each copy: one, or two for DUP.
+    pub at: [Option<u64>; 2],
+    /// The chunk's block group type and profile bits.
+    pub flags: u64,
 }
 
 /// Logical-to-physical address translation, sorted by logical start.
@@ -72,28 +97,40 @@ impl ChunkMap {
         logical
             .checked_add(len)
             .ok_or_else(|| other("chunk end overflows"))?;
-        // The first stripe on this device holds the data (DUP and RAID1
-        // keep identical copies).
-        let mut physical = None;
+        // The first stripe on this device holds the data; DUP keeps an
+        // identical second copy on the same device.
+        let mut here = [None, None];
+        let mut ours = 0usize;
         for i in 0..usize::from(num_stripes) {
             let at = i
                 .checked_mul(STRIPE_LEN)
                 .and_then(|n| n.checked_add(CHUNK_HEADER))
                 .ok_or_else(|| other("chunk size overflows"))?;
             if le64(data, at)? == devid {
-                physical = Some(le64(data, at.saturating_add(8))?);
-                break;
+                let physical = le64(data, at.saturating_add(8))?;
+                physical
+                    .checked_add(len)
+                    .ok_or_else(|| other("chunk end overflows"))?;
+                if let Some(slot) = here.get_mut(ours) {
+                    *slot = Some(physical);
+                }
+                ours = ours.saturating_add(1);
             }
         }
-        let physical =
-            physical.ok_or_else(|| other("chunk has no stripe on the volume's device"))?;
-        physical
-            .checked_add(len)
-            .ok_or_else(|| other("chunk end overflows"))?;
+        let [first, second] = here;
+        let physical = first.ok_or_else(|| other("chunk has no stripe on the volume's device"))?;
+        let dup = flags & TYPE_DUP != 0;
+        let expected: u16 = if dup { 2 } else { 1 };
+        let writable = flags & MIRRORED_ACROSS == 0
+            && num_stripes == expected
+            && ours == usize::from(expected);
         self.insert(Chunk {
             start: logical,
             len,
             physical,
+            mirror: second.filter(|_| dup),
+            flags,
+            writable,
         })
     }
 
@@ -102,7 +139,7 @@ impl ChunkMap {
         if let Some(same) = self.chunks.get(at).filter(|c| c.start == chunk.start) {
             // The system chunk is in both the bootstrap array and the chunk
             // tree; the two must agree.
-            return if same.len == chunk.len && same.physical == chunk.physical {
+            return if *same == chunk {
                 Ok(())
             } else {
                 Err(other("two chunk items disagree about one chunk"))
@@ -124,16 +161,72 @@ impl ChunkMap {
         Ok(())
     }
 
-    /// The device offset of `logical`, and how many bytes from there to the
-    /// end of the chunk.
-    pub fn map(&self, logical: u64) -> Result<(u64, u64)> {
+    /// Checks that every chunk can be written: SINGLE or DUP, inside the
+    /// device, and no two copies anywhere on the same bytes (a write to one
+    /// would damage the other).
+    pub fn check_writable(&self, device_len: u64) -> Result<()> {
+        let mut ranges = Vec::with_capacity(self.chunks.len().saturating_mul(2));
+        for chunk in &self.chunks {
+            if !chunk.writable {
+                return Err(unsupported(NOT_WRITABLE));
+            }
+            for physical in [Some(chunk.physical), chunk.mirror].into_iter().flatten() {
+                let end = physical.saturating_add(chunk.len);
+                if end > device_len {
+                    return Err(out_of_range("chunk stripe end", end, "device", device_len));
+                }
+                ranges.push((physical, end));
+            }
+        }
+        ranges.sort_unstable();
+        let mut highest = 0u64;
+        for (start, end) in ranges {
+            if start < highest {
+                return Err(other("two chunk stripes overlap on the device"));
+            }
+            highest = end;
+        }
+        Ok(())
+    }
+
+    /// Where a write of `len` bytes at `logical` goes; the range must lie in
+    /// one writable chunk.
+    pub fn copies(&self, logical: u64, len: u64) -> Result<Copies> {
+        let chunk = self.chunk_at(logical)?;
+        if !chunk.writable {
+            return Err(unsupported(NOT_WRITABLE));
+        }
+        let within = logical.saturating_sub(chunk.start);
+        let room = chunk.len.saturating_sub(within);
+        if len > room {
+            return Err(out_of_range("write length", len, "chunk end", room));
+        }
+        Ok(Copies {
+            at: [
+                Some(chunk.physical.saturating_add(within)),
+                chunk.mirror.map(|m| m.saturating_add(within)),
+            ],
+            flags: chunk.flags,
+        })
+    }
+
+    /// Each chunk's logical start, length and type bits.
+    #[cfg(test)]
+    pub fn ranges(&self) -> Vec<(u64, u64, u64)> {
+        self.chunks
+            .iter()
+            .map(|c| (c.start, c.len, c.flags))
+            .collect()
+    }
+
+    /// The chunk that holds `logical`.
+    fn chunk_at(&self, logical: u64) -> Result<&Chunk> {
         let after = self.chunks.partition_point(|c| c.start <= logical);
         let chunk = after
             .checked_sub(1)
             .and_then(|i| self.chunks.get(i))
             .ok_or_else(|| out_of_range("logical address", logical, "first chunk", 0))?;
-        let within = logical.saturating_sub(chunk.start);
-        if within >= chunk.len {
+        if logical.saturating_sub(chunk.start) >= chunk.len {
             return Err(out_of_range(
                 "logical address",
                 logical,
@@ -141,6 +234,14 @@ impl ChunkMap {
                 chunk.start.saturating_add(chunk.len),
             ));
         }
+        Ok(chunk)
+    }
+
+    /// The device offset of `logical`, and how many bytes from there to the
+    /// end of the chunk.
+    pub fn map(&self, logical: u64) -> Result<(u64, u64)> {
+        let chunk = self.chunk_at(logical)?;
+        let within = logical.saturating_sub(chunk.start);
         Ok((
             chunk.physical.saturating_add(within),
             chunk.len.saturating_sub(within),

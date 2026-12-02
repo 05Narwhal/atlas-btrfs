@@ -6,7 +6,7 @@
 //! the geometry.
 
 use super::bytes::{le16, le32, le64, slice, u8_at, uuid_at};
-use super::crc::crc32c;
+use super::csum::ChecksumKind;
 use super::{bad_crc, invalid, other, out_of_range, unsupported};
 use atlas_fs_core::error::Result;
 
@@ -35,26 +35,6 @@ const INCOMPAT_KNOWN: u64 = 1 // mixed backrefs
     | INCOMPAT_METADATA_UUID
     | 1 << 11 // raid1c3 and raid1c4
     | 1 << 16; // simple quota
-
-/// The checksum a volume uses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChecksumKind {
-    Crc32c,
-    XxHash64,
-    Sha256,
-    Blake2b,
-}
-
-impl ChecksumKind {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Crc32c => "crc32c",
-            Self::XxHash64 => "xxhash64",
-            Self::Sha256 => "sha256",
-            Self::Blake2b => "blake2b",
-        }
-    }
-}
 
 /// Where a tree starts.
 #[derive(Debug, Clone, Copy)]
@@ -114,16 +94,10 @@ impl Superblock {
             )
             .into());
         }
-        let csum = match le16(buf, 0xC4)? {
-            0 => ChecksumKind::Crc32c,
-            1 => ChecksumKind::XxHash64,
-            2 => ChecksumKind::Sha256,
-            3 => ChecksumKind::Blake2b,
-            other => return Err(invalid("csum_type", u64::from(other))),
-        };
-        if csum == ChecksumKind::Crc32c
-            && le32(buf, 0)? != crc32c(slice(buf, 0x20, SB_SIZE.saturating_sub(0x20))?)
-        {
+        let kind = le16(buf, 0xC4)?;
+        let csum =
+            ChecksumKind::from_type(kind).ok_or_else(|| invalid("csum_type", u64::from(kind)))?;
+        if !csum.matches(buf) {
             return Err(bad_crc("superblock", at));
         }
         let bytenr = le64(buf, 0x30)?;

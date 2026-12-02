@@ -1,5 +1,9 @@
 # Changelog
 
+## 26.0.3-a
+
+Tree block and superblock checksums are verified for all four kinds (crc32c, xxhash64, sha256, blake2b); before, only crc32c was. New dependencies: `sha2` and `blake2`. Groundwork for writing, not public yet: the chunk map keeps both copies of a DUP chunk, and a copy-on-write tree writer edits, splits and joins tree blocks.
+
 ## 26.0.2-a
 
 Crate metadata: the documentation link now points to https://disk-atlas.julianloy.com/docs and the homepage field is removed. No code changes.
