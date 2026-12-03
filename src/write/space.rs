@@ -30,7 +30,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::bytes::{le32, le64, slice, u8_at};
-use super::super::chunk::{ChunkMap, TYPE_METADATA, TYPE_SYSTEM};
+use super::super::chunk::{ChunkMap, TYPE_DUP, TYPE_METADATA, TYPE_SYSTEM};
+use super::roots::DEV_TREE_ID;
 use super::super::sb::{
     COMPAT_RO_BLOCK_GROUP_TREE, COMPAT_RO_FREE_SPACE_TREE, COMPAT_RO_FREE_SPACE_TREE_VALID,
     INCOMPAT_SKINNY, SB_OFFSETS,
@@ -40,13 +41,18 @@ use super::super::{invalid, limit, other, unsupported};
 use super::roots::{
     BLOCK_GROUP_TREE_ID, EXTENT_TREE_ID, FREE_SPACE_TREE_ID, Roots,
 };
-use super::txn::{Allocator, BlockRef, CHUNK_TREE_ID, Event, Txn};
+use super::txn::{Allocator, BlockRef, CHUNK_TREE_ID, Event, NewChunk, Txn};
 use atlas_fs_core::error::{Error, Result};
 
 pub(crate) const EXTENT_ITEM: u8 = 168;
 pub(crate) const METADATA_ITEM: u8 = 169;
 pub(crate) const TREE_BLOCK_REF: u8 = 176;
 pub(crate) const BLOCK_GROUP_ITEM: u8 = 192;
+pub(crate) const CHUNK_ITEM: u8 = 228;
+pub(crate) const DEV_ITEM: u8 = 216;
+pub(crate) const DEV_EXTENT: u8 = 204;
+/// The object id of device items in the chunk tree.
+const DEV_ITEMS: u64 = 1;
 pub(crate) const FREE_SPACE_INFO: u8 = 198;
 pub(crate) const FREE_SPACE_EXTENT: u8 = 199;
 pub(crate) const FREE_SPACE_BITMAP: u8 = 200;
@@ -154,6 +160,8 @@ struct Group {
     /// The info item is in the tree and says this many extents.
     info: Option<u32>,
     dirty: bool,
+    /// Made in this transaction: its block group item is not in the tree.
+    created: bool,
 }
 
 impl Group {
@@ -212,6 +220,37 @@ pub(crate) struct Space {
     applied: BTreeSet<u64>,
     /// The change in bytes of tree blocks, by owner tree.
     delta: BTreeMap<u64, i64>,
+    dev: Device,
+    /// Chunks made in this transaction, not yet in the chunk tree.
+    fresh: Vec<Fresh>,
+    /// The same, as the transaction must see them to map addresses.
+    announce: Vec<NewChunk>,
+}
+
+/// The one device: what the chunk tree and the device tree say of it.
+#[derive(Debug, Clone)]
+struct Device {
+    id: u64,
+    total: u64,
+    uuid: [u8; 16],
+    chunk_tree_uuid: [u8; 16],
+    /// The device item (chunk tree) as it is now.
+    item: Vec<u8>,
+    /// `bytes_used` of the device item as the tree holds it.
+    synced_used: u64,
+    used: u64,
+    /// Device ranges no chunk uses.
+    free: Ranges,
+}
+
+/// A chunk made by this transaction.
+#[derive(Debug, Clone)]
+struct Fresh {
+    logical: u64,
+    len: u64,
+    item: Vec<u8>,
+    /// The device offset of each stripe.
+    stripes: Vec<u64>,
 }
 
 impl Space {
@@ -269,6 +308,7 @@ impl Space {
                         bitmaps: Vec::new(),
                         info: None,
                         dirty: false,
+                        created: false,
                     },
                 );
             }
@@ -292,6 +332,9 @@ impl Space {
             to_remove: BTreeMap::new(),
             applied: BTreeSet::new(),
             delta: BTreeMap::new(),
+            dev: Self::load_device(trees, src, roots)?,
+            fresh: Vec::new(),
+            announce: Vec::new(),
         })
     }
 
@@ -433,6 +476,28 @@ impl Space {
     /// Takes `len` bytes, aligned to `align`, from a group whose type has a
     /// bit of `wanted`.
     fn take(&mut self, wanted: u64, len: u64, align: u64) -> Result<u64> {
+        let found = match self.find(wanted, len, align) {
+            Some(found) => found,
+            None => {
+                self.grow(wanted)?;
+                self.find(wanted, len, align)
+                    .ok_or_else(|| no_space(len, "no free block group space"))?
+            }
+        };
+        let (group, at) = found;
+        let g = self
+            .groups
+            .get_mut(&group)
+            .ok_or_else(|| other("a block group vanished"))?;
+        take_range(&mut g.free, at, len)?;
+        g.used = g.used.saturating_add(len);
+        g.dirty = true;
+        Ok(at)
+    }
+
+    /// The first place in a group of type `wanted` with `len` free bytes at
+    /// `align` clear of the superblock copies: its group and address.
+    fn find(&self, wanted: u64, len: u64, align: u64) -> Option<(u64, u64)> {
         let mut found = None;
         'groups: for group in self.groups.values().filter(|g| g.flags & wanted != 0) {
             for (&start, &size) in &group.free {
@@ -449,15 +514,7 @@ impl Space {
                 }
             }
         }
-        let (group, at) = found.ok_or_else(|| no_space(len, "no free block group space"))?;
-        let g = self
-            .groups
-            .get_mut(&group)
-            .ok_or_else(|| other("a block group vanished"))?;
-        take_range(&mut g.free, at, len)?;
-        g.used = g.used.saturating_add(len);
-        g.dirty = true;
-        Ok(at)
+        found
     }
 
     /// Notes that the tree block `bytenr` is in the extent tree's way no more
@@ -481,7 +538,7 @@ impl Space {
         Ok(())
     }
 
-    fn grow(&mut self, tree: u64, by: i64) {
+    fn account(&mut self, tree: u64, by: i64) {
         let slot = self.delta.entry(tree).or_insert(0);
         *slot = slot.saturating_add(by);
     }
@@ -496,7 +553,7 @@ impl Space {
                 tree,
             } => {
                 self.to_add.insert(bytenr, (level, tree));
-                self.grow(tree, size);
+                self.account(tree, size);
             }
             Event::Replaced { old, new, tree } => {
                 self.to_add.insert(new, (old.level, tree));
@@ -504,7 +561,7 @@ impl Space {
                 self.retire(old.bytenr)?;
             }
             Event::Dropped { block, tree } => {
-                self.grow(tree, size.saturating_neg());
+                self.account(tree, size.saturating_neg());
                 if block.generation == self.generation {
                     if self.to_add.remove(&block.bytenr).is_none() {
                         self.to_remove.insert(block.bytenr, (block, tree));
@@ -535,16 +592,43 @@ impl Space {
             plan.blocks.push((at, Block::Add { level, tree }));
         }
         let group_tree = self.group_tree;
+        for chunk in std::mem::take(&mut self.fresh) {
+            let devid = self.dev.id;
+            plan.ops.push(Op {
+                tree: CHUNK_TREE_ID,
+                key: Key::new(256, CHUNK_ITEM, chunk.logical),
+                edit: Edit::Insert(chunk.item.clone()),
+            });
+            for physical in &chunk.stripes {
+                plan.ops.push(Op {
+                    tree: DEV_TREE_ID,
+                    key: Key::new(devid, DEV_EXTENT, *physical),
+                    edit: Edit::Insert(dev_extent(&self.dev, chunk.logical, chunk.len)),
+                });
+            }
+        }
+        if self.dev.used != self.dev.synced_used {
+            self.dev.synced_used = self.dev.used;
+            plan.ops.push(Op {
+                tree: CHUNK_TREE_ID,
+                key: Key::new(DEV_ITEMS, DEV_ITEM, self.dev.id),
+                edit: Edit::Update(self.dev.item.clone()),
+            });
+        }
         for g in self.groups.values_mut() {
-            if g.used != g.synced_used {
-                let mut data = Vec::with_capacity(24);
-                data.extend_from_slice(&g.used.to_le_bytes());
-                data.extend_from_slice(&g.chunk_objectid.to_le_bytes());
-                data.extend_from_slice(&g.flags.to_le_bytes());
+            if g.created {
+                g.created = false;
+                g.synced_used = g.used;
                 plan.ops.push(Op {
                     tree: group_tree,
                     key: Key::new(g.start, BLOCK_GROUP_ITEM, g.len),
-                    edit: Edit::Update(data),
+                    edit: Edit::Insert(group_item(g)),
+                });
+            } else if g.used != g.synced_used {
+                plan.ops.push(Op {
+                    tree: group_tree,
+                    key: Key::new(g.start, BLOCK_GROUP_ITEM, g.len),
+                    edit: Edit::Update(group_item(g)),
                 });
                 g.synced_used = g.used;
             }
@@ -615,6 +699,10 @@ fn free_space_ops(g: &mut Group, ops: &mut Vec<Op>) {
 }
 
 impl Allocator for Space {
+    fn take_new_chunks(&mut self) -> Vec<NewChunk> {
+        std::mem::take(&mut self.announce)
+    }
+
     fn tree_block(&mut self, tree: u64) -> Result<u64> {
         let wanted = if tree == CHUNK_TREE_ID {
             TYPE_SYSTEM
@@ -771,5 +859,197 @@ impl Space {
                 free: g.free.clone(),
             })
             .collect()
+    }
+}
+
+fn group_item(g: &Group) -> Vec<u8> {
+    let mut data = Vec::with_capacity(24);
+    data.extend_from_slice(&g.used.to_le_bytes());
+    data.extend_from_slice(&g.chunk_objectid.to_le_bytes());
+    data.extend_from_slice(&g.flags.to_le_bytes());
+    data
+}
+
+/// A device extent item: which chunk a stretch of the device belongs to.
+fn dev_extent(dev: &Device, logical: u64, len: u64) -> Vec<u8> {
+    let mut data = Vec::with_capacity(48);
+    data.extend_from_slice(&CHUNK_TREE_ID.to_le_bytes());
+    data.extend_from_slice(&256u64.to_le_bytes());
+    data.extend_from_slice(&logical.to_le_bytes());
+    data.extend_from_slice(&len.to_le_bytes());
+    data.extend_from_slice(&dev.chunk_tree_uuid);
+    data
+}
+
+/// Device bytes below this are never given to a chunk.
+const DEVICE_START: u64 = 1 << 20;
+const MIB: u64 = 1 << 20;
+/// The smallest chunk worth making.
+const MIN_CHUNK: u64 = 4 * MIB;
+
+impl Space {
+    fn load_device(trees: &Trees, src: &dyn NodeSource, roots: &Roots) -> Result<Device> {
+        let sb = trees.superblock();
+        let chunk_root = roots.get(CHUNK_TREE_ID)?.root;
+        let key = Key::new(DEV_ITEMS, DEV_ITEM, sb.devid);
+        let item = tree::find(src, chunk_root, key)?
+            .ok_or_else(|| other("the chunk tree has no device item"))?
+            .item()?
+            .1
+            .to_vec();
+        let mut uuid = [0u8; 16];
+        uuid.copy_from_slice(slice(&item, 66, 16)?);
+        let used = le64(&item, 16)?;
+        let total = sb.total_bytes.min(trees.device_len());
+        let chunk_tree_uuid = src.node(chunk_root.bytenr, chunk_root.level)?.chunk_uuid()?;
+        let mut free = Ranges::new();
+        add_range(&mut free, DEVICE_START, total.saturating_sub(DEVICE_START))?;
+        let mut cursor = tree::seek_ge(
+            src,
+            roots.get(DEV_TREE_ID)?.root,
+            Key::new(sb.devid, DEV_EXTENT, 0),
+        )?;
+        while let Some(c) = cursor.as_mut() {
+            let (key, data) = c.item()?;
+            if key.objectid > sb.devid {
+                break;
+            }
+            if key.objectid == sb.devid && key.ty == DEV_EXTENT {
+                let from = key.offset.max(DEVICE_START);
+                let to = key.offset.saturating_add(le64(data, 24)?).min(total);
+                if to > from {
+                    // A stripe the free map does not hold whole is outside
+                    // the volume's device size: nothing there to protect.
+                    let _ = take_range(&mut free, from, to.saturating_sub(from));
+                }
+            }
+            if !c.next()? {
+                break;
+            }
+        }
+        Ok(Device {
+            id: sb.devid,
+            total,
+            uuid,
+            chunk_tree_uuid,
+            item,
+            synced_used: used,
+            used,
+            free,
+        })
+    }
+
+    /// Makes a new chunk (and its block group) of type `wanted`, with the
+    /// profile the volume already uses for that type.
+    fn grow(&mut self, wanted: u64) -> Result<()> {
+        let want = match wanted {
+            TYPE_METADATA => 256 * MIB,
+            TYPE_DATA => 1024 * MIB,
+            _ => return Err(no_space(self.node, "the system block group is full")),
+        };
+        let profile = self
+            .groups
+            .values()
+            .find(|g| g.flags & wanted != 0)
+            .map_or(
+                if wanted == TYPE_METADATA { TYPE_DUP } else { 0 },
+                |g| g.flags & TYPE_DUP,
+            );
+        let flags = wanted | profile;
+        let copies = if flags & TYPE_DUP != 0 { 2usize } else { 1 };
+        let cap = (self.dev.total / 10).max(2 * MIN_CHUNK) / MIB * MIB;
+        let mut size = want.min(cap);
+        let stripes = loop {
+            if let Some(found) = self.place(size, copies) {
+                break found;
+            }
+            size = size / 2 / MIB * MIB;
+            if size < MIN_CHUNK {
+                return Err(no_space(MIN_CHUNK, "no room on the device for a new chunk"));
+            }
+        };
+        let logical = self
+            .groups
+            .values()
+            .map(Group::end)
+            .max()
+            .unwrap_or(DEVICE_START)
+            .div_ceil(MIB)
+            .saturating_mul(MIB);
+        let mut item = Vec::with_capacity(48 + 32 * copies);
+        item.extend_from_slice(&size.to_le_bytes());
+        item.extend_from_slice(&EXTENT_TREE_ID.to_le_bytes());
+        item.extend_from_slice(&(64u64 << 10).to_le_bytes());
+        item.extend_from_slice(&flags.to_le_bytes());
+        item.extend_from_slice(&(64u32 << 10).to_le_bytes());
+        item.extend_from_slice(&(64u32 << 10).to_le_bytes());
+        item.extend_from_slice(&u32::try_from(self.sector).unwrap_or(4096).to_le_bytes());
+        item.extend_from_slice(&u16::try_from(copies).unwrap_or(1).to_le_bytes());
+        item.extend_from_slice(&1u16.to_le_bytes());
+        for physical in &stripes {
+            item.extend_from_slice(&self.dev.id.to_le_bytes());
+            item.extend_from_slice(&physical.to_le_bytes());
+            item.extend_from_slice(&self.dev.uuid);
+        }
+        self.chunks.add(logical, &item, self.dev.id)?;
+        let mut free = Ranges::new();
+        add_range(&mut free, logical, size)?;
+        self.groups.insert(
+            logical,
+            Group {
+                start: logical,
+                len: size,
+                flags,
+                chunk_objectid: 256,
+                used: 0,
+                synced_used: 0,
+                free,
+                retired: Ranges::new(),
+                synced: Ranges::new(),
+                bitmaps: Vec::new(),
+                info: None,
+                dirty: true,
+                created: true,
+            },
+        );
+        let on_device = size.saturating_mul(u64::try_from(copies).unwrap_or(2));
+        self.dev.used = self.dev.used.saturating_add(on_device);
+        if let Some(field) = self.dev.item.get_mut(16..24) {
+            field.copy_from_slice(&self.dev.used.to_le_bytes());
+        }
+        self.announce.push(NewChunk {
+            logical,
+            item: item.clone(),
+        });
+        self.fresh.push(Fresh {
+            logical,
+            len: size,
+            item,
+            stripes,
+        });
+        Ok(())
+    }
+
+    /// Finds `copies` places of `size` bytes on the device, takes them, and
+    /// returns their offsets.
+    fn place(&mut self, size: u64, copies: usize) -> Option<Vec<u64>> {
+        let mut free = self.dev.free.clone();
+        let mut at = Vec::with_capacity(copies);
+        for _ in 0..copies {
+            let start = free.iter().find_map(|(&s, &l)| {
+                let from = s.div_ceil(MIB).saturating_mul(MIB);
+                (from.saturating_add(size) <= s.saturating_add(l)).then_some(from)
+            })?;
+            take_range(&mut free, start, size).ok()?;
+            at.push(start);
+        }
+        self.dev.free = free;
+        Some(at)
+    }
+
+    /// The bytes the device item says are used, and the device's size, for
+    /// the superblock's copy of the device item.
+    pub fn device_used(&self) -> u64 {
+        self.dev.used
     }
 }

@@ -942,6 +942,14 @@ fn b2_edit_an_image() {
             let (key, data) = xattr(base + i, limit);
             assert!(txn.update(&mut fs, key, &data).unwrap());
         }
+        let fill: u64 = std::env::var("DISK_ATLAS_BTRFS_B2_FILL")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        for i in 0..fill {
+            let (key, data) = xattr(1_000_000 + round * fill + i, limit);
+            txn.insert(&mut fs, key, &data).unwrap();
+        }
         *roots.tree_mut(FS_TREE_ID).unwrap() = fs;
         settle(&mut txn, &mut roots).unwrap();
         check::space(&txn, &trees, &roots, Some(txn.alloc.bytes_used()))
@@ -967,6 +975,7 @@ fn b2_edit_an_image() {
             put(&mut block, 0x50, &root.bytenr.to_le_bytes());
             put(&mut block, 0x58, &chunk.bytenr.to_le_bytes());
             put(&mut block, 0x78, &used.to_le_bytes());
+            put(&mut block, 0xD9, &txn.alloc.device_used().to_le_bytes());
             put(&mut block, 0xA4, &chunk_generation.to_le_bytes());
             block[0xC6] = root.level;
             block[0xC7] = chunk.level;

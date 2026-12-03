@@ -23,7 +23,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use super::super::chunk::{TYPE_METADATA, TYPE_SYSTEM};
+use super::super::chunk::{ChunkMap, Copies, TYPE_METADATA, TYPE_SYSTEM};
 use super::super::sb::{SB_OFFSETS, TreeRoot};
 use super::super::tree::{self, Cursor, ITEM, Key, MAX_LEVEL, Node, NodeSource, Trees};
 use super::super::{invalid, limit, other};
@@ -80,8 +80,22 @@ pub(crate) enum Event {
     Dropped { block: BlockRef, tree: u64 },
 }
 
+/// A chunk the allocator made during the transaction: its logical start and
+/// the chunk item (the value of its key in the chunk tree). The transaction
+/// must be able to map addresses in it before the chunk tree says so.
+#[derive(Debug, Clone)]
+pub(crate) struct NewChunk {
+    pub logical: u64,
+    pub item: Vec<u8>,
+}
+
 /// Where new tree blocks go.
 pub(crate) trait Allocator {
+    /// The chunks made since the last call.
+    fn take_new_chunks(&mut self) -> Vec<NewChunk> {
+        Vec::new()
+    }
+
     /// The logical address, a multiple of the node size, of a free block for
     /// tree `tree`: in a SYSTEM chunk for the chunk tree, a METADATA chunk
     /// for every other. Never a block the committed volume uses, including
@@ -107,6 +121,8 @@ pub(crate) struct Txn<A> {
     /// before it commits.
     retired: HashSet<u64>,
     events: Vec<Event>,
+    /// Chunks the allocator made in this transaction.
+    added: ChunkMap,
     /// An edit failed part way: nothing of this transaction may be written.
     broken: bool,
     pub alloc: A,
@@ -138,9 +154,19 @@ impl<A: Allocator> Txn<A> {
             dirty: BTreeMap::new(),
             retired: HashSet::new(),
             events: Vec::new(),
+            added: ChunkMap::default(),
             broken: false,
             alloc,
         })
+    }
+
+    /// Where a write of `len` bytes at `logical` goes: in a chunk made in
+    /// this transaction, or one of the volume.
+    pub fn copies(&self, logical: u64, len: u64) -> Result<Copies> {
+        match self.added.copies(logical, len) {
+            Ok(copies) => Ok(copies),
+            Err(_) => self.trees.chunks().copies(logical, len),
+        }
     }
 
     pub fn generation(&self) -> u64 {
@@ -216,6 +242,10 @@ impl<A: Allocator> Txn<A> {
     /// this layer can see.
     fn new_address(&mut self, tree: u64) -> Result<u64> {
         let at = self.alloc.tree_block(tree)?;
+        let devid = self.trees.superblock().devid;
+        for chunk in self.alloc.take_new_chunks() {
+            self.added.add(chunk.logical, &chunk.item, devid)?;
+        }
         let size = u64::from(self.trees.superblock().node_size);
         if at == 0 || at.checked_rem(size) != Some(0) {
             return Err(invalid("new tree block address", at));
@@ -223,7 +253,7 @@ impl<A: Allocator> Txn<A> {
         if self.dirty.contains_key(&at) || self.retired.contains(&at) {
             return Err(invalid("new tree block address (in use)", at));
         }
-        let copies = self.trees.chunks().copies(at, size)?;
+        let copies = self.copies(at, size)?;
         let wanted = if tree == CHUNK_TREE_ID {
             TYPE_SYSTEM
         } else {
@@ -723,7 +753,11 @@ impl<A: Allocator> Txn<A> {
         let csum = self.trees.superblock().csum;
         let size = u64::from(self.trees.superblock().node_size);
         for (&bytenr, node) in &mut self.dirty {
-            let copies = self.trees.chunks().copies(bytenr, size)?;
+            let copies = if let Ok(c) = self.added.copies(bytenr, size) {
+                c
+            } else {
+                self.trees.chunks().copies(bytenr, size)?
+            };
             let node = Arc::make_mut(node);
             csum.stamp(&mut node.buf);
             // A block read at this address earlier is about to be replaced.
