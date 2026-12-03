@@ -2,7 +2,7 @@
 
 [![crates.io](https://img.shields.io/crates/v/atlas-btrfs.svg)](https://crates.io/crates/atlas-btrfs) [![docs](https://img.shields.io/badge/docs-disk--atlas.julianloy.com-blue)](https://disk-atlas.julianloy.com/docs) [![CI](https://github.com/05Narwhal/atlas-btrfs/actions/workflows/ci.yml/badge.svg)](https://github.com/05Narwhal/atlas-btrfs/actions/workflows/ci.yml) ![License](https://img.shields.io/crates/l/atlas-btrfs.svg)
 
-**A read-only Btrfs reader with subvolumes, compression and checksum verification.**
+**A Btrfs reader and writer with subvolumes, compression and checksum verification.**
 
 `atlas-btrfs` mounts a Btrfs volume from any `BlockSource` and implements `atlas_fs_core::fs::FileSystem`, so folders, names, file content and allocation come through the same trait as every other `atlas-*` reader.
 
@@ -13,6 +13,18 @@
 - **Inline, regular, preallocated and sparse** extents.
 - **zlib, LZO** (in-house decoder) and **zstd** compression.
 - **Checksums verified on every tree block** (crc32c, xxhash64, sha256 or blake2b); the address each block records is checked too.
+
+## Writing
+
+`mount_writable` takes a `BlockTarget` and returns the same volume with `FileSystem::writer()`:
+
+- Create files and folders, overwrite, rename, move and remove; set dates, permissions and owners.
+- Every operation is one copy-on-write transaction: data and new tree blocks, a flush, then the superblock copies. A cut leaves the old volume or the new one. Only the first 512 bytes of the superblock change, so a torn superblock write is harmless.
+- Data checksums for all four checksum kinds, the extent tree, the free space tree, the block group tree and new chunks are kept right.
+- `FileSystemWrite::batch` commits many new files together.
+- `FileSystemWrite::check` verifies the trees, the space bookkeeping, names, link counts, extent references and checksum coverage.
+
+Plain (uncompressed) data is written. **Refused for writing:** volumes without the free space tree or skinny metadata, quotas, mixed block groups, an unreplayed log, seeding volumes, RAID profiles, read-only subvolumes, shared (snapshotted) tree blocks and data with shared references, and removing or renaming a file with several hard links. Links and extended attributes are not written.
 
 ## Quick start
 
@@ -39,19 +51,19 @@ for entry in batch.iter() {
 
 A node id packs the subvolume and the inode: the low 40 bits are the inode number and the bits above are the subvolume's id (0 for the default subvolume). In the default subvolume a node id is simply the inode number.
 
-File data is never checked against its data checksums.
+File data is not checked against its data checksums when it is read.
 
 ## Limits
 
-Read-only. Not supported: more than one device, RAID0, RAID5, RAID6 and RAID10 profiles, encryption, send streams, quotas, the free-space tree, extended attributes, zoned devices, and log tree replay (a volume that was not unmounted cleanly may show the state before its last changes).
+Not supported: more than one device, RAID0, RAID5, RAID6 and RAID10 profiles, encryption, send streams, reading extended attributes, zoned devices, and log tree replay (a volume that was not unmounted cleanly may show the state before its last changes).
 
 ## Safety and robustness
 
 - **No `unsafe`.** The crate is `#![forbid(unsafe_code)]`.
 - **On-disk bytes are hostile.** Every length, offset and count read from a disk is validated before use. Damage is returned as an error, never a panic, an unchecked index or an unbounded loop.
 - **Lints enforce it.** Clippy's `indexing_slicing`, `arithmetic_side_effects`, `unwrap_used`, `expect_used` and `panic` lints are on for the library code.
-- **Read-only.** Nothing in this crate writes to a disk or image.
-- **Fuzzed.** A `cargo-fuzz` target in `fuzz/` runs the parser on arbitrary bytes.
+- **Writes only when asked.** `mount` never writes; only `mount_writable` does.
+- **Fuzzed.** `cargo-fuzz` targets in `fuzz/` run the parser on arbitrary bytes and the writer on damaged volumes.
 
 ## Feature flags
 
