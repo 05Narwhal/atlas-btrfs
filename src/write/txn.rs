@@ -112,6 +112,7 @@ struct Step {
     slot: usize,
 }
 
+#[derive(Clone)]
 pub(crate) struct Txn<A> {
     trees: Arc<Trees>,
     generation: u64,

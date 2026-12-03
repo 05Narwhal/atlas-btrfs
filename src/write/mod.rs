@@ -6,7 +6,15 @@
 //! groups, free space tree).
 
 pub(crate) mod check;
+mod commit;
+#[cfg(test)]
+mod fs_tests;
+mod ops;
+mod tx;
+mod volume;
+pub(crate) use volume::Writer;
 pub(crate) mod dataref;
+pub(crate) mod fsck;
 mod node;
 pub(crate) mod roots;
 pub(crate) mod space;

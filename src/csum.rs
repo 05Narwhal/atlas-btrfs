@@ -24,6 +24,15 @@ pub enum ChecksumKind {
 }
 
 impl ChecksumKind {
+    /// How many bytes of the checksum field this kind fills.
+    pub(super) fn len(self) -> usize {
+        match self {
+            Self::Crc32c => 4,
+            Self::XxHash64 => 8,
+            Self::Sha256 | Self::Blake2b => 32,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Crc32c => "crc32c",

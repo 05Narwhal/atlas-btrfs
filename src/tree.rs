@@ -253,6 +253,14 @@ impl Trees {
         }
     }
 
+    /// Takes over the blocks `old` had cached: the same volume after a
+    /// commit, which forgot every address it wrote.
+    pub fn inherit(&self, old: &Trees) {
+        if let (Ok(mut mine), Ok(mut theirs)) = (self.cache.lock(), old.cache.lock()) {
+            std::mem::swap(&mut *mine, &mut *theirs);
+        }
+    }
+
     /// The length of the device in bytes.
     pub fn device_len(&self) -> u64 {
         self.source.len()

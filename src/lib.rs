@@ -76,14 +76,14 @@
 )]
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 
 use atlas_fs_core::error::{CorruptKind, Corruption, Error, Location, Result};
 use atlas_fs_core::fs::{
-    DirBatch, DirEntry, DirProgress, DirStream, EntryFlags, Extent, FileSystem, Metadata, NodeId,
-    NodeKind, Owner, Stream, VolumeIdentity, VolumeInfo,
+    DirBatch, DirEntry, DirProgress, DirStream, EntryFlags, Extent, FileSystem, FileSystemWrite,
+    Metadata, NodeId, NodeKind, Owner, Stream, VolumeIdentity, VolumeInfo,
 };
-use atlas_fs_core::io::block::{BlockSource, MemSource, check_range};
+use atlas_fs_core::io::block::{BlockSource, BlockTarget, MemSource, check_range};
 
 mod bytes;
 mod chunk;
@@ -197,7 +197,7 @@ struct Loc {
 
 /// What every handle, folder stream and open file shares.
 struct Inner {
-    trees: Trees,
+    trees: Arc<Trees>,
     root_tree: TreeRoot,
     /// The subvolume the volume opens in, and its top folder's inode.
     default_root: u64,
@@ -209,12 +209,28 @@ struct Inner {
     parents: Mutex<HashMap<u64, u64>>,
 }
 
+/// The state the handles of a volume read, replaced by every commit.
+type Shared = Arc<RwLock<Inner>>;
+
+/// The volume as last committed. A commit holds the write lock only while it
+/// swaps the new state in.
+fn read_view(shared: &Shared) -> RwLockReadGuard<'_, Inner> {
+    shared.read().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// A mounted Btrfs volume.
 pub struct Btrfs {
-    inner: Arc<Inner>,
+    inner: Shared,
     info: VolumeInfo,
     identity: VolumeIdentity,
     csum: ChecksumKind,
+    writer: Option<write::Writer>,
+}
+
+impl Btrfs {
+    fn view(&self) -> RwLockReadGuard<'_, Inner> {
+        read_view(&self.inner)
+    }
 }
 
 const fn assert_send_sync<T: Send + Sync>() {}
@@ -275,13 +291,22 @@ fn open_trees(source: Arc<dyn BlockSource>) -> Result<Trees> {
     Ok(Trees::new(source, sb, chunks))
 }
 
+/// Mounts the volume in `target` for reading and writing. Refuses volumes the
+/// writer cannot keep right (see [`write`]).
+pub fn mount_writable(target: Arc<dyn BlockTarget>) -> Result<Btrfs> {
+    let source: Arc<dyn BlockSource> = target.clone();
+    let mut volume = mount(source)?;
+    volume.writer = Some(write::Writer::new(Arc::clone(&volume.inner), target)?);
+    Ok(volume)
+}
+
 /// Mounts the volume in `source`.
 pub fn mount(source: Arc<dyn BlockSource>) -> Result<Btrfs> {
     let trees = open_trees(source)?;
     let sb = trees.superblock().clone();
     let root_tree = sb.root;
     let mut inner = Inner {
-        trees,
+        trees: Arc::new(trees),
         root_tree,
         default_root: FS_TREE,
         root_ino: FIRST_INO,
@@ -317,7 +342,8 @@ pub fn mount(source: Arc<dyn BlockSource>) -> Result<Btrfs> {
     change[..8].copy_from_slice(&sb.generation.to_be_bytes());
     change[8..].copy_from_slice(&sb.bytes_used.to_be_bytes());
     Ok(Btrfs {
-        inner: Arc::new(inner),
+        inner: Arc::new(RwLock::new(inner)),
+        writer: None,
         info,
         identity: VolumeIdentity {
             id: sb.fsid,
@@ -352,6 +378,16 @@ fn components(path: &[u8]) -> Vec<Vec<u8>> {
 }
 
 impl Inner {
+    /// Drops what was remembered from the trees of an earlier commit.
+    fn forget(&self) {
+        if let Ok(mut map) = self.subvols.lock() {
+            map.clear();
+        }
+        if let Ok(mut cache) = self.decoded.lock() {
+            cache.clear();
+        }
+    }
+
     /// The id of the subvolume the root tree's `default` entry names.
     fn default_subvolume(&self, dir_objectid: u64) -> Result<Option<u64>> {
         let key = Key::new(
@@ -533,7 +569,7 @@ impl Inner {
 impl Btrfs {
     /// The number of names that lead to `node`.
     pub fn link_count(&self, node: NodeId) -> Result<u32> {
-        Ok(self.inner.node_inode(node)?.2.nlink)
+        Ok(self.view().node_inode(node)?.2.nlink)
     }
 
     /// The checksum the volume uses for its metadata.
@@ -550,8 +586,7 @@ impl Btrfs {
 
 /// A folder listing.
 struct BtrfsDir {
-    inner: Arc<Inner>,
-    root: TreeRoot,
+    inner: Shared,
     /// The folder, and the index to resume at.
     dir: Loc,
     next_index: u64,
@@ -562,6 +597,8 @@ impl BtrfsDir {
     /// What a listing reports about the entry `loc`.
     fn entry_info(
         &self,
+        inner: &Inner,
+        root: TreeRoot,
         loc: Loc,
         ftype: u8,
     ) -> (
@@ -570,21 +607,18 @@ impl BtrfsDir {
         Option<atlas_fs_core::fs::Timestamp>,
         EntryFlags,
     ) {
-        let Ok(inode) = self.inner.load_inode(self.root, loc.ino, loc.ino) else {
+        let Ok(inode) = inner.load_inode(root, loc.ino, loc.ino) else {
             return (kind_of_ftype(ftype), None, None, EntryFlags::EMPTY);
         };
         let kind = inode.kind();
         let mut flags = EntryFlags::EMPTY;
         if kind == NodeKind::Symlink
-            && let Some(node) = self.inner.pack(loc)
+            && let Some(node) = inner.pack(loc)
         {
-            if let Some(parent) = self.inner.pack(self.dir) {
-                self.inner.remember(node.0, parent.0);
+            if let Some(parent) = inner.pack(self.dir) {
+                inner.remember(node.0, parent.0);
             }
-            if self
-                .inner
-                .links_to_dir(self.dir, self.root, loc.ino, &inode)
-            {
+            if inner.links_to_dir(self.dir, root, loc.ino, &inode) {
                 flags = flags.with(EntryFlags::LINKS_TO_DIRECTORY);
             }
         }
@@ -612,9 +646,11 @@ impl DirStream for BtrfsDir {
 
 impl BtrfsDir {
     fn fill(&mut self, out: &mut DirBatch, max: usize) -> Result<DirProgress> {
-        let inner = Arc::clone(&self.inner);
+        let shared = Arc::clone(&self.inner);
+        let inner = read_view(&shared);
+        let root = inner.subvol_of(self.dir.root, self.dir.ino)?;
         let key = Key::new(self.dir.ino, DIR_INDEX, self.next_index);
-        let Some(mut cursor) = inner.trees.seek_ge(self.root, key)? else {
+        let Some(mut cursor) = inner.trees.seek_ge(root, key)? else {
             return Ok(DirProgress::Done);
         };
         let mut added = 0usize;
@@ -645,7 +681,8 @@ impl BtrfsDir {
                         flags: EntryFlags::EMPTY,
                     });
                 } else {
-                    let (kind, size, modified, flags) = self.entry_info(loc, rec.ftype);
+                    let (kind, size, modified, flags) =
+                        self.entry_info(&inner, root, loc, rec.ftype);
                     out.push(DirEntry {
                         node,
                         name: &shown,
@@ -674,8 +711,9 @@ impl BtrfsDir {
 
 /// The data of one regular file.
 struct BtrfsFile {
-    inner: Arc<Inner>,
-    root: TreeRoot,
+    inner: Shared,
+    /// The subvolume the file is in.
+    root: u64,
     ino: u64,
     len: u64,
 }
@@ -691,43 +729,54 @@ impl BlockSource for BtrfsFile {
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
         check_range(offset, buf.len(), self.len)?;
-        self.inner.read_file(self.root, self.ino, offset, buf)
+        let inner = read_view(&self.inner);
+        let root = inner.subvol_of(self.root, self.ino)?;
+        inner.read_file(root, self.ino, offset, buf)
     }
 }
 
 impl FileSystem for Btrfs {
     fn info(&self) -> VolumeInfo {
-        self.info.clone()
+        let mut info = self.info.clone();
+        let view = self.view();
+        let sb = view.trees.superblock();
+        info.free_bytes = Some(sb.total_bytes.saturating_sub(sb.bytes_used));
+        info
+    }
+
+    fn writer(&self) -> Option<&dyn FileSystemWrite> {
+        self.writer.as_ref().map(|w| w as &dyn FileSystemWrite)
     }
 
     fn root(&self) -> NodeId {
-        self.inner
-            .pack(Loc {
-                root: self.inner.default_root,
-                ino: self.inner.root_ino,
-            })
-            .unwrap_or(NodeId(self.inner.root_ino))
+        let view = self.view();
+        view.pack(Loc {
+            root: view.default_root,
+            ino: view.root_ino,
+        })
+        .unwrap_or(NodeId(view.root_ino))
     }
 
     fn metadata(&self, node: NodeId) -> Result<Metadata> {
-        let (loc, root, inode) = self.inner.node_inode(node)?;
+        let view = self.view();
+        let (loc, root, inode) = view.node_inode(node)?;
         let kind = inode.kind();
         let mut flags = EntryFlags::EMPTY;
         let mut link_target = None;
         if kind == NodeKind::Symlink
-            && let Ok(target) = self.inner.read_link(root, loc.ino, &inode)
+            && let Ok(target) = view.read_link(root, loc.ino, &inode)
         {
             // A relative link can be followed only from the folder it was
             // listed in.
-            let start = match self.inner.parent_of(node.0) {
-                Some(parent) => self.inner.unpack(NodeId(parent)).ok(),
+            let start = match view.parent_of(node.0) {
+                Some(parent) => view.unpack(NodeId(parent)).ok(),
                 None => (target.first() == Some(&b'/')).then_some(Loc {
-                    root: self.inner.default_root,
-                    ino: self.inner.root_ino,
+                    root: view.default_root,
+                    ino: view.root_ino,
                 }),
             };
             if let Some(start) = start
-                && self.inner.links_to_dir(start, root, loc.ino, &inode)
+                && view.links_to_dir(start, root, loc.ino, &inode)
             {
                 flags = flags.with(EntryFlags::LINKS_TO_DIRECTORY);
             }
@@ -755,56 +804,55 @@ impl FileSystem for Btrfs {
     }
 
     fn lookup(&self, dir: NodeId, name: &str) -> Result<Option<NodeId>> {
+        let view = self.view();
         let name = name.as_bytes();
         if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
             return Ok(None);
         }
-        let (loc, _, inode) = self.inner.node_inode(dir)?;
+        let (loc, _, inode) = view.node_inode(dir)?;
         if !inode.is_dir() {
             return Err(Error::NotADirectory { node: dir.0 });
         }
-        let Some(found) = self.inner.find(loc, name)? else {
+        let Some(found) = view.find(loc, name)? else {
             return Ok(None);
         };
-        let Some(node) = self.inner.pack(found) else {
+        let Some(node) = view.pack(found) else {
             return Ok(None);
         };
-        if let Ok(root) = self.inner.subvol_of(found.root, node.0)
-            && self
-                .inner
+        if let Ok(root) = view.subvol_of(found.root, node.0)
+            && view
                 .load_inode(root, found.ino, node.0)
                 .is_ok_and(|i| i.is_symlink())
         {
-            self.inner.remember(node.0, dir.0);
+            view.remember(node.0, dir.0);
         }
         Ok(Some(node))
     }
 
     fn read_dir(&self, dir: NodeId) -> Result<Box<dyn DirStream>> {
-        let (mut loc, mut root, mut inode) = self.inner.node_inode(dir)?;
+        let view = self.view();
+        let (mut loc, mut root, mut inode) = view.node_inode(dir)?;
         if inode.is_symlink() {
-            let target = self.inner.read_link(root, loc.ino, &inode)?;
-            let start = self
-                .inner
+            let target = view.read_link(root, loc.ino, &inode)?;
+            let start = view
                 .parent_of(dir.0)
-                .and_then(|p| self.inner.unpack(NodeId(p)).ok())
+                .and_then(|p| view.unpack(NodeId(p)).ok())
                 .unwrap_or(Loc {
-                    root: self.inner.default_root,
-                    ino: self.inner.root_ino,
+                    root: view.default_root,
+                    ino: view.root_ino,
                 });
-            let Some(found) = self.inner.resolve(start, &target)? else {
+            let Some(found) = view.resolve(start, &target)? else {
                 return Err(Error::NotADirectory { node: dir.0 });
             };
             loc = found;
-            root = self.inner.subvol_of(loc.root, dir.0)?;
-            inode = self.inner.load_inode(root, loc.ino, dir.0)?;
+            root = view.subvol_of(loc.root, dir.0)?;
+            inode = view.load_inode(root, loc.ino, dir.0)?;
         }
         if !inode.is_dir() {
             return Err(Error::NotADirectory { node: dir.0 });
         }
         Ok(Box::new(BtrfsDir {
             inner: Arc::clone(&self.inner),
-            root,
             dir: loc,
             next_index: 0,
             done: false,
@@ -812,30 +860,32 @@ impl FileSystem for Btrfs {
     }
 
     fn extents(&self, node: NodeId, stream: Stream) -> Result<Vec<Extent>> {
+        let view = self.view();
         if !matches!(stream, Stream::Data) {
             return Err(Error::NoSuchStream { node: node.0 });
         }
-        let (loc, root, inode) = self.inner.node_inode(node)?;
+        let (loc, root, inode) = view.node_inode(node)?;
         match inode.kind() {
             NodeKind::Directory => Err(Error::IsADirectory { node: node.0 }),
-            NodeKind::File | NodeKind::Symlink => self.inner.file_runs(root, loc.ino),
+            NodeKind::File | NodeKind::Symlink => view.file_runs(root, loc.ino),
             _ => Err(Error::NoSuchStream { node: node.0 }),
         }
     }
 
     fn open(&self, node: NodeId, stream: Stream) -> Result<Arc<dyn BlockSource>> {
+        let view = self.view();
         if !matches!(stream, Stream::Data) {
             return Err(Error::NoSuchStream { node: node.0 });
         }
-        let (loc, root, inode) = self.inner.node_inode(node)?;
+        let (loc, root, inode) = view.node_inode(node)?;
         match inode.kind() {
             NodeKind::Directory => Err(Error::IsADirectory { node: node.0 }),
             NodeKind::Symlink => Ok(Arc::new(MemSource::new(
-                self.inner.read_link(root, loc.ino, &inode)?,
+                view.read_link(root, loc.ino, &inode)?,
             ))),
             NodeKind::File => Ok(Arc::new(BtrfsFile {
                 inner: Arc::clone(&self.inner),
-                root,
+                root: loc.root,
                 ino: loc.ino,
                 len: inode.size,
             })),
@@ -844,6 +894,11 @@ impl FileSystem for Btrfs {
     }
 
     fn identity(&self) -> Option<VolumeIdentity> {
-        Some(self.identity)
+        let view = self.view();
+        let sb = view.trees.superblock();
+        let mut identity = self.identity;
+        identity.change[..8].copy_from_slice(&sb.generation.to_be_bytes());
+        identity.change[8..].copy_from_slice(&sb.bytes_used.to_be_bytes());
+        Some(identity)
     }
 }

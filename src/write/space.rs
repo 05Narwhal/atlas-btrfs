@@ -203,6 +203,7 @@ impl Plan {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Space {
     node: u64,
     sector: u64,
@@ -1102,6 +1103,42 @@ impl Space {
         g.used = g.used.saturating_sub(len);
         g.dirty = true;
         Ok(())
+    }
+}
+
+impl Space {
+    /// Makes sure `bytes` of metadata space are free now, making a metadata
+    /// chunk when the groups there are do not have that much.
+    pub fn reserve_metadata(&mut self, bytes: u64) -> Result<()> {
+        let free = |s: &Space| -> u64 {
+            s.groups
+                .values()
+                .filter(|g| g.flags & TYPE_METADATA != 0)
+                .flat_map(|g| g.free.values())
+                .sum()
+        };
+        if free(self) >= bytes {
+            return Ok(());
+        }
+        let grown = self.grow(TYPE_METADATA);
+        let now = free(self);
+        if now >= bytes {
+            return Ok(());
+        }
+        grown?;
+        Err(Error::NoSpace {
+            needed: bytes,
+            free: now,
+            what: "metadata space",
+        })
+    }
+}
+
+impl Txn<Space> {
+    /// [`Space::reserve_metadata`], with a chunk made for it mapped at once.
+    pub fn reserve_metadata(&mut self, bytes: u64) -> Result<()> {
+        self.alloc.reserve_metadata(bytes)?;
+        self.adopt_chunks()
     }
 }
 

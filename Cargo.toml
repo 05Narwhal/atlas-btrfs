@@ -38,3 +38,6 @@ todo = "warn"
 print_stdout = "warn"
 print_stderr = "warn"
 undocumented_unsafe_blocks = "deny"
+
+[dev-dependencies]
+atlas-fs-core = { version = "26.0.3-a", path = "../atlas-fs-core", features = ["testkit"] }

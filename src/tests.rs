@@ -56,11 +56,11 @@ fn read_all(fs: &Btrfs, path: &str) -> Vec<u8> {
 
 /// The compression type of every extent record of the file at `path`.
 fn compressions(fs: &Btrfs, path: &str) -> Vec<u8> {
-    let loc = fs.inner.unpack(walk_to(fs, path)).unwrap();
-    let root = fs.inner.subvol(loc.root).unwrap().unwrap();
+    let loc = fs.view().unpack(walk_to(fs, path)).unwrap();
+    let root = fs.view().subvol(loc.root).unwrap().unwrap();
     let mut out = Vec::new();
-    let mut cursor = fs
-        .inner
+    let view = fs.view();
+    let mut cursor = view
         .trees
         .seek_ge(root, Key::new(loc.ino, tree::EXTENT_DATA, 0))
         .unwrap();
@@ -346,7 +346,7 @@ fn the_default_subvolume_is_the_one_the_root_tree_names() {
     let mut volume = Volume::new();
     volume.other_default = true;
     let fs = mount_bytes(volume.image()).unwrap();
-    assert_eq!(fs.inner.default_root, 256);
+    assert_eq!(fs.view().default_root, 256);
     assert_eq!(fs.root(), NodeId(256));
     assert_eq!(
         names(&fs, fs.root()),
@@ -355,7 +355,7 @@ fn the_default_subvolume_is_the_one_the_root_tree_names() {
     assert_eq!(read_all(&fs, "other.txt"), b"other");
     // Subvolume 5 is no longer the default, so it takes a packed id.
     let loc = Loc { root: 5, ino: 256 };
-    assert_eq!(fs.inner.pack(loc), Some(NodeId((5 << 40) | 256)));
+    assert_eq!(fs.view().pack(loc), Some(NodeId((5 << 40) | 256)));
     assert_eq!(
         names(&fs, NodeId((5 << 40) | 256)).len(),
         3,
