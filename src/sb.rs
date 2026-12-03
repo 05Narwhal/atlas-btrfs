@@ -20,6 +20,13 @@ const ARRAY_MAX: usize = 2048;
 const MAX_LEVEL: u8 = 7;
 
 const INCOMPAT_METADATA_UUID: u64 = 1 << 10;
+/// Tree blocks keep a METADATA_ITEM (the level in the key) in the extent tree.
+pub(super) const INCOMPAT_SKINNY: u64 = 1 << 8;
+/// The free space tree is kept, and is current.
+pub(super) const COMPAT_RO_FREE_SPACE_TREE: u64 = 1;
+pub(super) const COMPAT_RO_FREE_SPACE_TREE_VALID: u64 = 1 << 1;
+/// Block group items live in their own tree (11), not the extent tree.
+pub(super) const COMPAT_RO_BLOCK_GROUP_TREE: u64 = 1 << 3;
 /// What this reader understands. Anything else (zoned devices, the RAID
 /// stripe tree, extent tree v2) changes where things are.
 const INCOMPAT_KNOWN: u64 = 1 // mixed backrefs
@@ -57,6 +64,8 @@ pub(super) struct Superblock {
     pub sector_size: u32,
     pub node_size: u32,
     pub csum: ChecksumKind,
+    pub incompat: u64,
+    pub compat_ro: u64,
     pub devid: u64,
     pub label: Vec<u8>,
     pub sys_chunk_array: Vec<u8>,
@@ -164,6 +173,8 @@ impl Superblock {
             sector_size,
             node_size,
             csum,
+            incompat,
+            compat_ro: le64(buf, 0xB4)?,
             devid: le64(buf, 0xC9)?,
             label: label_raw.get(..label_len).unwrap_or(&[]).to_vec(),
             sys_chunk_array: slice(buf, 0x32B, array_size)?.to_vec(),

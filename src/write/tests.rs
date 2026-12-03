@@ -900,3 +900,87 @@ fn reference_images_pass_the_check() {
     }
     assert!(seen > 0);
 }
+
+/// The fs tree of an image `mkfs.btrfs` made, edited through the space
+/// bookkeeping: the extent tree, block group items, free space tree and root
+/// items follow, and the superblocks point at the result, so the outside
+/// checker can judge a volume this writer changed.
+///
+/// `DISK_ATLAS_BTRFS_B2=<image to change>`; `DISK_ATLAS_BTRFS_B2_ROUNDS`
+/// (default 1) repeats the edit in as many transactions, each committed.
+#[test]
+#[ignore = "edits an image file in place, for the outside checker"]
+fn b2_edit_an_image() {
+    use super::roots::{FS_TREE_ID, Roots};
+    use super::space::{Space, settle};
+    let path = std::env::var("DISK_ATLAS_BTRFS_B2").expect("DISK_ATLAS_BTRFS_B2");
+    let rounds: u64 = std::env::var("DISK_ATLAS_BTRFS_B2_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let target =
+        Arc::new(atlas_fs_core::io::file::FileTarget::open(std::path::Path::new(&path)).unwrap());
+    for round in 0..rounds {
+        let trees = Arc::new(open_trees(target.clone()).unwrap());
+        let sb = trees.superblock().clone();
+        let mut roots = Roots::load(&trees).unwrap();
+        check::space(&*trees, &trees, &roots, Some(sb.bytes_used))
+            .unwrap_or_else(|e| panic!("round {round}: the volume as mkfs or the last commit left it: {e}"));
+        let space = Space::load(&trees, &roots).unwrap();
+        let mut txn = Txn::new(trees.clone(), space).unwrap();
+        let mut fs = roots.get(FS_TREE_ID).unwrap();
+        let limit = (sb.node_size as usize / 2).min(1500);
+        let base = round * 2000;
+        for i in 0..1200u64 {
+            let (key, data) = xattr(base + i, 40 + (i % 300) as usize);
+            txn.insert(&mut fs, key, &data).unwrap();
+        }
+        for i in (0..900u64).filter(|i| i % 3 != 0) {
+            assert!(txn.delete(&mut fs, xattr(base + i, 0).0).unwrap());
+        }
+        for i in (900..1200u64).step_by(2) {
+            let (key, data) = xattr(base + i, limit);
+            assert!(txn.update(&mut fs, key, &data).unwrap());
+        }
+        *roots.tree_mut(FS_TREE_ID).unwrap() = fs;
+        settle(&mut txn, &mut roots).unwrap();
+        check::space(&txn, &trees, &roots, Some(txn.alloc.bytes_used()))
+            .unwrap_or_else(|e| panic!("round {round}: after settling: {e}"));
+        for tree in roots.all() {
+            check::tree(&txn, tree.root, 1 << 20)
+                .unwrap_or_else(|e| panic!("round {round}: tree {}: {e}", tree.id));
+        }
+        txn.write_out(&*target).unwrap();
+        target.flush().unwrap();
+        let generation = txn.generation().to_le_bytes();
+        let root = roots.get(1).unwrap().root;
+        let chunk = roots.get(CHUNK_TREE_ID).unwrap().root;
+        let used = txn.alloc.bytes_used();
+        let chunk_generation = txn.node(chunk.bytenr, chunk.level).unwrap().generation().unwrap();
+        for at in SB_OFFSETS {
+            if at + 4096 > target.len() {
+                continue;
+            }
+            let mut block = vec![0u8; 4096];
+            target.read_at(at, &mut block).unwrap();
+            put(&mut block, 0x48, &generation);
+            put(&mut block, 0x50, &root.bytenr.to_le_bytes());
+            put(&mut block, 0x58, &chunk.bytenr.to_le_bytes());
+            put(&mut block, 0x78, &used.to_le_bytes());
+            put(&mut block, 0xA4, &chunk_generation.to_le_bytes());
+            block[0xC6] = root.level;
+            block[0xC7] = chunk.level;
+            sb.csum.stamp(&mut block);
+            target.write_at(at, &block).unwrap();
+        }
+        target.flush().unwrap();
+        #[allow(clippy::print_stdout)]
+        {
+            println!(
+                "round {round}: generation {} used {used} fs tree {}",
+                txn.generation(),
+                roots.get(FS_TREE_ID).unwrap().root.bytenr
+            );
+        }
+    }
+}
