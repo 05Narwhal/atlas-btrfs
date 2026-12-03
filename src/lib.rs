@@ -103,6 +103,9 @@ mod write;
 #[doc(hidden)]
 pub mod fuzz_seeds;
 #[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub mod fuzz_write;
+#[cfg(any(test, feature = "test-util"))]
 #[allow(dead_code)]
 mod synth;
 #[cfg(any(test, feature = "test-util"))]

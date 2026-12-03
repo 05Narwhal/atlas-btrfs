@@ -10,7 +10,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-atlas-btrfs = { path = ".." }
+atlas-btrfs = { path = "..", features = ["test-util"] }
 atlas-fs-core = { version = "26.0.3-a", path = "../../atlas-fs-core" }
 
 # Keeps the fuzz crate out of the library's own build.
@@ -23,6 +23,13 @@ debug = 1
 [[bin]]
 name = "btrfs_mount"
 path = "fuzz_targets/btrfs_mount.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "btrfs_write"
+path = "fuzz_targets/btrfs_write.rs"
 test = false
 doc = false
 bench = false

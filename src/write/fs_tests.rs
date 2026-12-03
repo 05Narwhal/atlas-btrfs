@@ -486,3 +486,24 @@ fn edit_a_kernel_image() {
         .collect();
     std::fs::write(format!("{path}.sha256"), list).unwrap();
 }
+
+/// The fuzz harness on a fixed run of scripts, so that it keeps working on
+/// Windows too.
+#[test]
+fn the_fuzz_harness_takes_scripts() {
+    let mut seed = 7u64;
+    for _ in 0..60 {
+        let input: Vec<u8> = (0..120)
+            .map(|_| {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                (seed >> 33) as u8
+            })
+            .collect();
+        crate::fuzz_write::run(&input);
+        // And the same script on the undamaged volume.
+        let mut clean = input.clone();
+        // Byte 0 picks the checksum kind, byte 1 the number of changes.
+        clean[1] = 0;
+        crate::fuzz_write::run(&clean);
+    }
+}
