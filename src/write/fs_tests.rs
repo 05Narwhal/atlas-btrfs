@@ -15,18 +15,24 @@ use atlas_fs_core::fs::{FileSystem, FileSystemWrite, NewTimes};
 use atlas_fs_core::io::block::{BlockTarget, MemTarget};
 use atlas_fs_core::testkit::{CutMode, ops, run_crash_cuts};
 
+fn unpack(packed: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    zstd::stream::read::Decoder::new(packed)
+        .unwrap()
+        .read_to_end(&mut out)
+        .unwrap();
+    out
+}
+
 /// `mkfs.btrfs` on 109 MiB, the smallest volume it makes.
 fn empty() -> &'static [u8] {
     static IMAGE: OnceLock<Vec<u8>> = OnceLock::new();
-    IMAGE.get_or_init(|| {
-        let packed: &[u8] = include_bytes!("../fixtures/empty-writable.img.zst");
-        let mut out = Vec::new();
-        zstd::stream::read::Decoder::new(packed)
-            .unwrap()
-            .read_to_end(&mut out)
-            .unwrap();
-        out
-    })
+    IMAGE.get_or_init(|| unpack(include_bytes!("../fixtures/empty-writable.img.zst")))
+}
+
+/// `mkfs.btrfs` on 256 MiB, for the large operations.
+fn roomy() -> Vec<u8> {
+    unpack(include_bytes!("../fixtures/empty-writable-256m.img.zst"))
 }
 
 fn open(image: &[u8]) -> (Arc<MemTarget>, Btrfs) {
@@ -76,10 +82,29 @@ fn the_standard_operations_read_back_and_check_clean() {
         assert!(seen.is_empty(), "{}: {seen:?}", op.name);
         clean(&volume).unwrap_or_else(|e| panic!("{}: {e}", op.name));
         writer(&volume).close().unwrap();
-        let again = mount(target).unwrap();
+        let again = mount(target.clone()).unwrap();
         let seen = ops::verify(&again, &op.after(), true, &[]);
         assert!(seen.is_empty(), "{} reopened: {seen:?}", op.name);
+        dump(&op, "done", &target.snapshot());
     }
+}
+
+/// With `DISK_ATLAS_BTRFS_CUTS=<folder>`, the finished image and what it must
+/// hold are left there for `btrfs check` and the kernel.
+fn dump(op: &ops::Op, label: &str, image: &[u8]) {
+    let Some(folder) = std::env::var_os("DISK_ATLAS_BTRFS_CUTS") else {
+        return;
+    };
+    let (before, after) = (op.before(), op.after());
+    ops::dump(
+        std::path::Path::new(&folder),
+        &format!("{label}-{}", op.name),
+        "btrfs",
+        image,
+        &after,
+        &after.gone_since(&before),
+    )
+    .unwrap();
 }
 
 /// One cut image must be a clean volume holding the tree from before the
@@ -160,16 +185,14 @@ fn the_heavy_operations() {
         if !op.heavy {
             continue;
         }
-        let (target, volume) = open(&prepared(&op));
+        let (target, volume) = open(&roomy());
+        op.prepare(&volume).unwrap();
         op.run(&volume)
             .unwrap_or_else(|e| panic!("{}: {e}", op.name));
         clean(&volume).unwrap_or_else(|e| panic!("{}: {e}", op.name));
         let seen = ops::verify(&volume, &op.after(), true, &[]);
         assert!(seen.is_empty(), "{}: {seen:?}", op.name);
-        if let Some(folder) = std::env::var_os("DISK_ATLAS_BTRFS_CUTS") {
-            let path = std::path::Path::new(&folder).join(format!("heavy-{}.img", op.name));
-            std::fs::write(path, target.snapshot()).unwrap();
-        }
+        dump(&op, "heavy", &target.snapshot());
     }
 }
 
@@ -335,4 +358,131 @@ fn hostile_trees_are_refused_not_followed() {
         }
         let _ = w.check();
     }
+}
+
+/// Every folder and file below `dir`, files with the SHA-256 of their bytes.
+fn walk(
+    fs: &Btrfs,
+    dir: atlas_fs_core::fs::NodeId,
+    prefix: &str,
+    out: &mut Vec<(String, String, u64)>,
+) {
+    let mut stream = fs.read_dir(dir).unwrap();
+    let mut batch = atlas_fs_core::fs::DirBatch::default();
+    loop {
+        let progress = stream.next_batch(&mut batch, 4096).unwrap();
+        if progress == atlas_fs_core::fs::DirProgress::Done {
+            break;
+        }
+    }
+    for entry in batch.iter() {
+        let path = format!("{prefix}{}", entry.name);
+        if entry.kind == atlas_fs_core::fs::NodeKind::Directory {
+            walk(fs, entry.node, &format!("{path}/"), out);
+        } else if entry.kind == atlas_fs_core::fs::NodeKind::File {
+            let data = fs
+                .open(entry.node, atlas_fs_core::fs::Stream::Data)
+                .unwrap();
+            let mut hash = <sha2::Sha256 as sha2::Digest>::new();
+            let (mut at, len) = (0, data.len());
+            let mut buf = vec![0u8; 1 << 20];
+            while at < len {
+                let n = (len - at).min(1 << 20) as usize;
+                data.read_at(at, &mut buf[..n]).unwrap();
+                sha2::Digest::update(&mut hash, &buf[..n]);
+                at += n as u64;
+            }
+            let hex: String = sha2::Digest::finalize(hash)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            out.push((path, hex, len));
+        }
+    }
+}
+
+/// `DISK_ATLAS_BTRFS_EDIT=<image>`: every operation on a copy of a volume the
+/// kernel made and filled (it is changed). What it must then hold goes to
+/// `<image>.sha256` for the kernel to compare.
+#[test]
+#[ignore = "edits the image named by DISK_ATLAS_BTRFS_EDIT"]
+fn edit_a_kernel_image() {
+    let path = std::env::var("DISK_ATLAS_BTRFS_EDIT").expect("DISK_ATLAS_BTRFS_EDIT");
+    let target =
+        Arc::new(atlas_fs_core::io::file::FileTarget::open(std::path::Path::new(&path)).unwrap());
+    let volume = mount_writable(target.clone()).unwrap();
+    let w = writer(&volume);
+    let root = volume.root();
+    let mut found = Vec::new();
+    walk(&volume, root, "", &mut found);
+    assert!(found.len() > 20, "{} files", found.len());
+    let times = NewTimes::default();
+    let moved = w.create_dir(root, "moved", &times).unwrap();
+    for (i, (file_path, _, _)) in found.iter().enumerate() {
+        let node = ops::find(&volume, file_path).unwrap();
+        match i % 4 {
+            0 => w.remove(node).unwrap(),
+            1 => {
+                let data = ops::Data {
+                    len: (i as u64 * 3571) % 200_000,
+                    seed: i as u64,
+                };
+                w.overwrite(node, &mut data.reader(), data.len, &times, &mut |_| {
+                    ControlFlow::Continue(())
+                })
+                .unwrap();
+            }
+            2 => w.rename(node, moved, &format!("m{i}")).unwrap(),
+            _ => {}
+        }
+    }
+    w.batch(&mut |w| {
+        let many = w.create_dir(root, "many", &times)?;
+        for i in 0..3000u64 {
+            let data = ops::Data {
+                len: (i * 977) % 9000,
+                seed: i,
+            };
+            w.create_file(
+                many,
+                &format!("file-{i}"),
+                &mut data.reader(),
+                data.len,
+                &times,
+                &mut |_| ControlFlow::Continue(()),
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let many = volume.lookup(root, "many").unwrap().unwrap();
+    for i in (0..3000).step_by(2) {
+        let node = volume.lookup(many, &format!("file-{i}")).unwrap().unwrap();
+        w.remove(node).unwrap();
+    }
+    let large = ops::Data {
+        len: 40 << 20,
+        seed: 99,
+    };
+    w.create_file(
+        root,
+        "large",
+        &mut large.reader(),
+        large.len,
+        &times,
+        &mut |_| ControlFlow::Continue(()),
+    )
+    .unwrap();
+    w.set_mode(many, 0o700).unwrap();
+    w.set_owner(many, 1000, 1000).unwrap();
+    clean(&volume).unwrap();
+    w.close().unwrap();
+    let again = mount(target).unwrap();
+    let mut now = Vec::new();
+    walk(&again, again.root(), "", &mut now);
+    let list: String = now
+        .iter()
+        .map(|(p, hash, _)| format!("{hash}  {p}\n"))
+        .collect();
+    std::fs::write(format!("{path}.sha256"), list).unwrap();
 }
