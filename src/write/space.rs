@@ -31,16 +31,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::bytes::{le32, le64, slice, u8_at};
 use super::super::chunk::{ChunkMap, TYPE_DUP, TYPE_METADATA, TYPE_SYSTEM};
-use super::roots::DEV_TREE_ID;
 use super::super::sb::{
     COMPAT_RO_BLOCK_GROUP_TREE, COMPAT_RO_FREE_SPACE_TREE, COMPAT_RO_FREE_SPACE_TREE_VALID,
     INCOMPAT_SKINNY, SB_OFFSETS,
 };
 use super::super::tree::{self, Key, MAX_LEVEL, NodeSource, Trees};
 use super::super::{invalid, limit, other, unsupported};
-use super::roots::{
-    BLOCK_GROUP_TREE_ID, EXTENT_TREE_ID, FREE_SPACE_TREE_ID, Roots,
-};
+use super::roots::DEV_TREE_ID;
+use super::roots::{BLOCK_GROUP_TREE_ID, EXTENT_TREE_ID, FREE_SPACE_TREE_ID, Roots};
 use super::txn::{Allocator, BlockRef, CHUNK_TREE_ID, Event, NewChunk, Txn};
 use atlas_fs_core::error::{Error, Result};
 
@@ -345,7 +343,8 @@ impl Space {
         sector: u64,
     ) -> Result<()> {
         let mut counts: BTreeMap<u64, u32> = BTreeMap::new();
-        let mut cursor = tree::seek_ge(src, roots.get(FREE_SPACE_TREE_ID)?.root, Key::new(0, 0, 0))?;
+        let mut cursor =
+            tree::seek_ge(src, roots.get(FREE_SPACE_TREE_ID)?.root, Key::new(0, 0, 0))?;
         while let Some(c) = cursor.as_mut() {
             let (key, data) = c.item()?;
             let group = groups
@@ -401,7 +400,9 @@ impl Space {
                     }
                     group.bitmaps.push(key);
                 }
-                other_type => return Err(invalid("free space tree item type", u64::from(other_type))),
+                other_type => {
+                    return Err(invalid("free space tree item type", u64::from(other_type)));
+                }
             }
             if !c.next()? {
                 break;
@@ -735,9 +736,9 @@ fn check_unused<A: Allocator>(txn: &Txn<A>, roots: &Roots, at: u64, len: u64) ->
     let (key, _) = found.item()?;
     let reach = match key.ty {
         EXTENT_ITEM => key.objectid.saturating_add(key.offset),
-        METADATA_ITEM => key.objectid.saturating_add(u64::from(
-            txn.trees().superblock().node_size,
-        )),
+        METADATA_ITEM => key
+            .objectid
+            .saturating_add(u64::from(txn.trees().superblock().node_size)),
         _ => 0,
     };
     if reach > at && key.objectid <= last {
@@ -835,9 +836,11 @@ pub(crate) fn settle(txn: &mut Txn<Space>, roots: &mut Roots) -> Result<()> {
             return Ok(());
         }
     }
-    Err(limit("rounds to settle the space bookkeeping", MAX_ROUNDS as u64))
+    Err(limit(
+        "rounds to settle the space bookkeeping",
+        MAX_ROUNDS as u64,
+    ))
 }
-
 
 /// A block group as the oracle sees it.
 pub(crate) struct GroupView {
@@ -901,7 +904,9 @@ impl Space {
         uuid.copy_from_slice(slice(&item, 66, 16)?);
         let used = le64(&item, 16)?;
         let total = sb.total_bytes.min(trees.device_len());
-        let chunk_tree_uuid = src.node(chunk_root.bytenr, chunk_root.level)?.chunk_uuid()?;
+        let chunk_tree_uuid = src
+            .node(chunk_root.bytenr, chunk_root.level)?
+            .chunk_uuid()?;
         let mut free = Ranges::new();
         add_range(&mut free, DEVICE_START, total.saturating_sub(DEVICE_START))?;
         let mut cursor = tree::seek_ge(
@@ -951,19 +956,25 @@ impl Space {
             .groups
             .values()
             .find(|g| g.flags & wanted != 0)
-            .map_or(
-                if wanted == TYPE_METADATA { TYPE_DUP } else { 0 },
-                |g| g.flags & TYPE_DUP,
-            );
+            .map_or(if wanted == TYPE_METADATA { TYPE_DUP } else { 0 }, |g| {
+                g.flags & TYPE_DUP
+            });
         let flags = wanted | profile;
         let copies = if flags & TYPE_DUP != 0 { 2usize } else { 1 };
-        let cap = (self.dev.total / 10).max(2 * MIN_CHUNK) / MIB * MIB;
+        let cap = (self.dev.total.checked_div(10).unwrap_or(0))
+            .max(MIN_CHUNK.saturating_mul(2))
+            .checked_div(MIB)
+            .unwrap_or(0)
+            .saturating_mul(MIB);
         let mut size = want.min(cap);
         let stripes = loop {
             if let Some(found) = self.place(size, copies) {
                 break found;
             }
-            size = size / 2 / MIB * MIB;
+            size = size
+                .checked_div(MIB.saturating_mul(2))
+                .unwrap_or(0)
+                .saturating_mul(MIB);
             if size < MIN_CHUNK {
                 return Err(no_space(MIN_CHUNK, "no room on the device for a new chunk"));
             }
@@ -976,7 +987,7 @@ impl Space {
             .unwrap_or(DEVICE_START)
             .div_ceil(MIB)
             .saturating_mul(MIB);
-        let mut item = Vec::with_capacity(48 + 32 * copies);
+        let mut item = Vec::with_capacity(copies.saturating_mul(32).saturating_add(48));
         item.extend_from_slice(&size.to_le_bytes());
         item.extend_from_slice(&EXTENT_TREE_ID.to_le_bytes());
         item.extend_from_slice(&(64u64 << 10).to_le_bytes());
@@ -1051,5 +1062,79 @@ impl Space {
     /// the superblock's copy of the device item.
     pub fn device_used(&self) -> u64 {
         self.dev.used
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ranges(r: &Ranges) -> Vec<(u64, u64)> {
+        r.iter().map(|(&s, &l)| (s, l)).collect()
+    }
+
+    #[test]
+    fn ranges_merge_split_and_refuse_overlap() {
+        let mut r = Ranges::new();
+        add_range(&mut r, 100, 50).unwrap();
+        add_range(&mut r, 200, 50).unwrap();
+        add_range(&mut r, 150, 50).unwrap();
+        assert_eq!(ranges(&r), vec![(100, 150)]);
+        take_range(&mut r, 120, 30).unwrap();
+        assert_eq!(ranges(&r), vec![(100, 20), (150, 100)]);
+        take_range(&mut r, 100, 20).unwrap();
+        assert_eq!(ranges(&r), vec![(150, 100)]);
+        add_range(&mut r, 100, 50).unwrap();
+        assert_eq!(ranges(&r), vec![(100, 150)]);
+        assert!(add_range(&mut r, 120, 10).is_err());
+        assert!(add_range(&mut r, 90, 20).is_err());
+        assert!(add_range(&mut r, u64::MAX, 2).is_err());
+        assert!(take_range(&mut r, 90, 20).is_err());
+        assert!(take_range(&mut r, 240, 20).is_err());
+        assert!(take_range(&mut Ranges::new(), 0, 1).is_err());
+        assert_eq!(ranges(&r), vec![(100, 150)]);
+    }
+
+    #[test]
+    fn a_group_rewritten_from_bitmaps_becomes_extents() {
+        let mut g = Group {
+            start: 1000,
+            len: 1000,
+            flags: TYPE_METADATA,
+            chunk_objectid: 256,
+            used: 0,
+            synced_used: 0,
+            free: Ranges::new(),
+            retired: Ranges::new(),
+            synced: Ranges::new(),
+            bitmaps: vec![Key::new(1000, FREE_SPACE_BITMAP, 1000)],
+            info: Some(1),
+            dirty: true,
+            created: false,
+        };
+        add_range(&mut g.free, 1000, 100).unwrap();
+        add_range(&mut g.retired, 1100, 100).unwrap();
+        add_range(&mut g.free, 1500, 100).unwrap();
+        let mut ops = Vec::new();
+        free_space_ops(&mut g, &mut ops);
+        let keys: Vec<(u8, Edit)> = ops.iter().map(|o| (o.key.ty, o.edit.clone())).collect();
+        assert_eq!(keys[0], (FREE_SPACE_BITMAP, Edit::Delete));
+        // Free now and retired ranges that touch are listed as one extent.
+        assert!(ops.contains(&Op {
+            tree: FREE_SPACE_TREE_ID,
+            key: Key::new(1000, FREE_SPACE_EXTENT, 200),
+            edit: Edit::Insert(Vec::new()),
+        }));
+        let info = ops.last().unwrap();
+        assert_eq!(info.key, Key::new(1000, FREE_SPACE_INFO, 1000));
+        assert_eq!(
+            info.edit,
+            Edit::Update([2u32.to_le_bytes(), 0u32.to_le_bytes()].concat())
+        );
+        // Nothing left to do the second time.
+        g.dirty = true;
+        let mut again = Vec::new();
+        free_space_ops(&mut g, &mut again);
+        assert!(again.is_empty());
     }
 }

@@ -924,8 +924,9 @@ fn b2_edit_an_image() {
         let trees = Arc::new(open_trees(target.clone()).unwrap());
         let sb = trees.superblock().clone();
         let mut roots = Roots::load(&trees).unwrap();
-        check::space(&*trees, &trees, &roots, Some(sb.bytes_used))
-            .unwrap_or_else(|e| panic!("round {round}: the volume as mkfs or the last commit left it: {e}"));
+        check::space(&*trees, &trees, &roots, Some(sb.bytes_used)).unwrap_or_else(|e| {
+            panic!("round {round}: the volume as mkfs or the last commit left it: {e}")
+        });
         let space = Space::load(&trees, &roots).unwrap();
         let mut txn = Txn::new(trees.clone(), space).unwrap();
         let mut fs = roots.get(FS_TREE_ID).unwrap();
@@ -964,7 +965,11 @@ fn b2_edit_an_image() {
         let root = roots.get(1).unwrap().root;
         let chunk = roots.get(CHUNK_TREE_ID).unwrap().root;
         let used = txn.alloc.bytes_used();
-        let chunk_generation = txn.node(chunk.bytenr, chunk.level).unwrap().generation().unwrap();
+        let chunk_generation = txn
+            .node(chunk.bytenr, chunk.level)
+            .unwrap()
+            .generation()
+            .unwrap();
         for at in SB_OFFSETS {
             if at + 4096 > target.len() {
                 continue;

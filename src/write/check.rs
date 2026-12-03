@@ -9,10 +9,10 @@ use std::collections::{BTreeMap, HashSet};
 
 use super::super::bytes::{le64, u8_at};
 use super::super::sb::TreeRoot;
-use super::roots::{EXTENT_TREE_ID, Roots};
-use super::space::{self, EXTENT_ITEM, METADATA_ITEM, Space};
 use super::super::tree::{self, Key, MAX_LEVEL, Node, NodeSource, Trees};
 use super::super::{invalid, limit, other};
+use super::roots::{EXTENT_TREE_ID, Roots};
+use super::space::{self, EXTENT_ITEM, METADATA_ITEM, Space};
 use atlas_fs_core::error::Result;
 
 /// What a checked tree holds.
