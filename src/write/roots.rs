@@ -38,6 +38,8 @@ const ROOT_ITEM_MIN: usize = 240;
 /// What a root item said when the volume was last committed.
 #[derive(Debug, Clone, Copy)]
 struct Committed {
+    /// The key offset of the root item (0, or the creation generation of a snapshot).
+    offset: u64,
     root: TreeRoot,
     bytes_used: u64,
 }
@@ -72,7 +74,7 @@ impl Roots {
         let mut cursor = trees.seek_ge(sb.root, Key::new(0, 0, 0))?;
         while let Some(c) = cursor.as_mut() {
             let (key, data) = c.item()?;
-            if key.ty == ROOT_ITEM && key.offset == 0 {
+            if key.ty == ROOT_ITEM {
                 if map.len() >= MAX_TREES {
                     return Err(limit("trees", MAX_TREES as u64));
                 }
@@ -93,6 +95,7 @@ impl Roots {
                 committed.insert(
                     key.objectid,
                     Committed {
+                        offset: key.offset,
                         root,
                         bytes_used: le64(data, BYTES_USED)?,
                     },
@@ -153,7 +156,7 @@ impl Roots {
                 continue;
             }
             let (root, bytes) = (now.root, then.bytes_used);
-            let key = Key::new(id, ROOT_ITEM, 0);
+            let key = Key::new(id, ROOT_ITEM, then.offset);
             let mut item = self
                 .trees
                 .get(&ROOT_TREE_ID)

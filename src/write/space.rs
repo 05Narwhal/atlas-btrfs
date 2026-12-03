@@ -271,7 +271,7 @@ impl Space {
         }
         if sb.incompat & INCOMPAT_SKINNY == 0 {
             return Err(unsupported(
-                "writing a Btrfs volume without skinny metadata",
+                "writing an older Btrfs volume (without skinny metadata): write it on Linux",
             ));
         }
         let group_tree = if sb.compat_ro & COMPAT_RO_BLOCK_GROUP_TREE != 0 {
@@ -1062,6 +1062,16 @@ impl Space {
     /// the superblock's copy of the device item.
     pub fn device_used(&self) -> u64 {
         self.dev.used
+    }
+}
+
+impl Txn<Space> {
+    /// Takes `len` bytes of data space (see [`Space::alloc_data`]); a chunk
+    /// made for it can be written through [`Txn::copies`] at once.
+    pub fn alloc_data(&mut self, len: u64) -> Result<u64> {
+        let at = self.alloc.alloc_data(len)?;
+        self.adopt_chunks()?;
+        Ok(at)
     }
 }
 

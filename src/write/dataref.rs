@@ -123,7 +123,7 @@ impl DataItem {
                 .checked_add(count)
                 .ok_or_else(|| other("extent reference count overflows"))?;
         } else {
-            let at = self.inline.partition_point(|(x, _)| x.hash() < r.hash());
+            let at = self.inline.partition_point(|(x, _)| x.hash() > r.hash());
             self.inline.insert(at, (r, count));
         }
         Ok(())
@@ -247,7 +247,7 @@ mod tests {
     }
 
     #[test]
-    fn references_are_kept_in_hash_order_and_counted() {
+    fn references_are_kept_in_descending_hash_order_and_counted() {
         let mut item = DataItem {
             refs: 0,
             generation: 9,
@@ -259,7 +259,7 @@ mod tests {
         item.add(r(258), 2).unwrap();
         assert_eq!(item.refs, 7);
         let hashes: Vec<u64> = item.inline.iter().map(|(x, _)| x.hash()).collect();
-        assert!(hashes.windows(2).all(|w| w[0] < w[1]));
+        assert!(hashes.windows(2).all(|w| w[0] > w[1]));
         let again = DataItem::parse(&item.encode()).unwrap();
         assert_eq!(again, item);
         item.remove(r(258), 3).unwrap();
@@ -309,6 +309,19 @@ fn kernel_made_data_items_round_trip() {
         if key.ty == EXTENT_ITEM && le64(data, 16).unwrap() == FLAG_DATA {
             let item = DataItem::parse(data).unwrap_or_else(|e| panic!("{key:?}: {e}"));
             assert_eq!(item.encode(), data, "{key:?}");
+            // Rebuilt by adding the references in the opposite order: only
+            // the hash order can put them back where the kernel keeps them.
+            let mut rebuilt = DataItem {
+                refs: 0,
+                generation: item.generation,
+                inline: Vec::new(),
+            };
+            for (r, count) in item.inline.iter().rev() {
+                rebuilt.add(*r, *count).unwrap();
+            }
+            assert_eq!(rebuilt.encode(), data, "{key:?}: hash order");
+            let hashes: Vec<u64> = item.inline.iter().map(|(r, _)| r.hash()).collect();
+            assert!(hashes.windows(2).all(|w| w[0] > w[1]), "{key:?}");
             items += 1;
             if item.inline.len() > 1 {
                 shared += 1;

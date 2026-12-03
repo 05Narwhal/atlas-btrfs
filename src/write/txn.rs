@@ -169,6 +169,15 @@ impl<A: Allocator> Txn<A> {
         }
     }
 
+    /// Maps the chunks the allocator made since the last call.
+    pub(super) fn adopt_chunks(&mut self) -> Result<()> {
+        let devid = self.trees.superblock().devid;
+        for chunk in self.alloc.take_new_chunks() {
+            self.added.add(chunk.logical, &chunk.item, devid)?;
+        }
+        Ok(())
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -242,10 +251,7 @@ impl<A: Allocator> Txn<A> {
     /// this layer can see.
     fn new_address(&mut self, tree: u64) -> Result<u64> {
         let at = self.alloc.tree_block(tree)?;
-        let devid = self.trees.superblock().devid;
-        for chunk in self.alloc.take_new_chunks() {
-            self.added.add(chunk.logical, &chunk.item, devid)?;
-        }
+        self.adopt_chunks()?;
         let size = u64::from(self.trees.superblock().node_size);
         if at == 0 || at.checked_rem(size) != Some(0) {
             return Err(invalid("new tree block address", at));

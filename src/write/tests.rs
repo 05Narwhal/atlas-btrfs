@@ -911,10 +911,20 @@ fn data_round_trip(
     use super::dataref::{DataRef, add_data_ref, drop_data_ref};
     use super::space::settle;
     let before = txn.alloc.bytes_used();
+    // More than the data group holds: a new data chunk, mapped at once.
+    let big_len = 20 << 20;
+    let big = txn.alloc_data(big_len).unwrap();
+    assert!(txn.copies(big, big_len).is_ok());
+    let big_ref = DataRef {
+        root: 5,
+        ino: 900,
+        offset: 0,
+    };
+    add_data_ref(txn, roots, big, big_len, big_ref, 1).unwrap();
     let mut got = Vec::new();
     for i in 0..40u64 {
         let len = 4096 * (1 + i % 7);
-        let at = txn.alloc.alloc_data(len).unwrap();
+        let at = txn.alloc_data(len).unwrap();
         let r = DataRef {
             root: 5,
             ino: 257 + i,
@@ -948,6 +958,8 @@ fn data_round_trip(
             txn.alloc.release_data(at, len, true).unwrap();
         }
     }
+    assert!(drop_data_ref(txn, roots, big, big_len, big_ref, 1).unwrap());
+    txn.alloc.release_data(big, big_len, true).unwrap();
     settle(txn, roots).unwrap();
     check::space(txn, trees, roots, None).unwrap_or_else(|e| panic!("after dropping data: {e}"));
 }
