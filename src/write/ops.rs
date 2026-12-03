@@ -826,11 +826,19 @@ fn csum_item_max(tx: &Tx) -> usize {
     let sb = tx.txn.trees().superblock();
     let node = usize::try_from(sb.node_size).unwrap_or(4096);
     let one = sb.csum.len().max(1);
-    (node / 2 / one).max(1).saturating_mul(one)
+    node.checked_div(one.saturating_mul(2))
+        .unwrap_or(1)
+        .max(1)
+        .saturating_mul(one)
 }
 
 fn csum_key(at: u64) -> Key {
     Key::new(CSUM_OBJECT, EXTENT_CSUM, at)
+}
+
+/// How many checksums of `one` bytes `bytes` of an item hold.
+pub(crate) fn per(bytes: usize, one: usize) -> u64 {
+    bytes.checked_div(one).unwrap_or(0) as u64
 }
 
 /// Adds the checksums `sums` of the sectors from the logical address `at`.
@@ -840,7 +848,7 @@ pub(crate) fn csum_add(tx: &mut Tx, at: u64, sums: &[u8]) -> Result<()> {
     let one = sb.csum.len().max(1);
     let most = csum_item_max(tx);
     for (i, piece) in sums.chunks(most).enumerate() {
-        let sectors = (i as u64).saturating_mul((most / one) as u64);
+        let sectors = (i as u64).saturating_mul(per(most, one));
         let start = at
             .checked_add(sectors.saturating_mul(sector))
             .ok_or_else(|| other("a checksum address overflows"))?;
@@ -866,16 +874,20 @@ pub(crate) fn csum_remove(tx: &mut Tx, at: u64, len: u64) -> Result<()> {
         k.objectid == CSUM_OBJECT && k.ty == EXTENT_CSUM && k.offset < end
     })?;
     for (key, data) in items {
-        let covered = ((data.len() / one) as u64).saturating_mul(sector);
+        let covered = per(data.len(), one).saturating_mul(sector);
         let item_end = key.offset.saturating_add(covered);
         if item_end <= at {
             continue;
         }
         tx.delete(CSUM_TREE_ID, key)?;
         let bytes_to = |upto: u64| -> usize {
-            usize::try_from(upto.saturating_sub(key.offset) / sector)
-                .unwrap_or(usize::MAX)
-                .saturating_mul(one)
+            usize::try_from(
+                upto.saturating_sub(key.offset)
+                    .checked_div(sector)
+                    .unwrap_or(0),
+            )
+            .unwrap_or(usize::MAX)
+            .saturating_mul(one)
         };
         if key.offset < at {
             let head = data

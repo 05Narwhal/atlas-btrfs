@@ -17,7 +17,7 @@ use super::super::inode::{FIRST_INO, dir_recs};
 use super::super::tree::{DIR_INDEX, DIR_ITEM, EXTENT_DATA, INODE_ITEM, INODE_REF, Key, Trees};
 use super::check;
 use super::dataref::DataItem;
-use super::ops::{CSUM_OBJECT, CSUM_TREE_ID, EXTENT_CSUM, InodeItem, NODATASUM, inode_refs};
+use super::ops::{CSUM_OBJECT, CSUM_TREE_ID, EXTENT_CSUM, InodeItem, NODATASUM, inode_refs, per};
 use super::roots::{EXTENT_TREE_ID, FS_TREE_ID};
 use super::space::{EXTENT_ITEM, FLAG_DATA};
 use super::tx::Tx;
@@ -284,7 +284,7 @@ fn extents_and_sums(tx: &Tx, used: &Used, report: &mut CheckReport) -> Result<()
         k.objectid == CSUM_OBJECT && k.ty == EXTENT_CSUM
     })?;
     for (key, data) in items {
-        let len = ((data.len() / one) as u64).saturating_mul(sector);
+        let len = per(data.len(), one).saturating_mul(sector);
         let end = key.offset.saturating_add(len);
         match covered.last_mut() {
             Some(last) if last.1 > key.offset => problem(
@@ -323,7 +323,10 @@ pub(crate) fn check(trees: Arc<Trees>) -> Result<CheckReport> {
     let tx = Tx::begin(Arc::clone(&trees))?;
     let mut report = CheckReport::default();
     let sb = trees.superblock();
-    let most = trees.device_len() / u64::from(sb.node_size).max(1);
+    let most = trees
+        .device_len()
+        .checked_div(u64::from(sb.node_size))
+        .unwrap_or(0);
     for tree in tx.roots.all() {
         if let Err(e) = check::tree(&tx.txn, tree.root, most) {
             problem(&mut report, format!("tree {}: {e}", tree.id));
