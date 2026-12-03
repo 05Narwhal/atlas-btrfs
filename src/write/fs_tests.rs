@@ -634,3 +634,95 @@ fn older_volumes_are_refused_for_writing() {
         );
     }
 }
+
+/// `DISK_ATLAS_BTRFS_SHARE=<image>`: a kernel-made volume with a snapshot
+/// (`vol` and `vol-snap`, files `d/f1`..`d/f1500`) is changed through both
+/// of them. Every file the changes did not name must read as before, in
+/// both trees, and the volume must check clean. What it must then hold goes
+/// to `<image>.sha256` for the kernel to compare.
+#[test]
+#[ignore = "edits the image named by DISK_ATLAS_BTRFS_SHARE"]
+fn edit_a_snapshot_image() {
+    let path = std::env::var("DISK_ATLAS_BTRFS_SHARE").expect("DISK_ATLAS_BTRFS_SHARE");
+    let target =
+        Arc::new(atlas_fs_core::io::file::FileTarget::open(std::path::Path::new(&path)).unwrap());
+    let volume = mount_writable(target.clone()).unwrap();
+    let w = writer(&volume);
+    let root = volume.root();
+    let mut before = Vec::new();
+    walk(&volume, root, "", &mut before);
+    let before: BTreeMap<String, String> = before.into_iter().map(|(p, h, _)| (p, h)).collect();
+    assert!(before.len() > 2500, "{} files", before.len());
+    let times = NewTimes::default();
+    let mut touched = std::collections::BTreeSet::new();
+    let data = |len: u64, seed: u64| ops::Data { len, seed };
+    // The owner's side: one overwritten, many removed.
+    let node = ops::find(&volume, "vol/d/f10").unwrap();
+    let d = data(70_000, 5);
+    w.overwrite(node, &mut d.reader(), d.len, &times, &mut |_| {
+        ControlFlow::Continue(())
+    })
+    .unwrap();
+    touched.insert("vol/d/f10".to_string());
+    for i in 20..=60 {
+        let p = format!("vol/d/f{i}");
+        w.remove(ops::find(&volume, &p).unwrap()).unwrap();
+        touched.insert(p);
+    }
+    clean(&volume).unwrap_or_else(|e| panic!("after the owner's changes: {e}"));
+    // The other side: overwritten, removed, created.
+    let node = ops::find(&volume, "vol-snap/d/f700").unwrap();
+    let d = data(3000, 6);
+    w.overwrite(node, &mut d.reader(), d.len, &times, &mut |_| {
+        ControlFlow::Continue(())
+    })
+    .unwrap();
+    touched.insert("vol-snap/d/f700".to_string());
+    for i in 800..=900 {
+        let p = format!("vol-snap/d/f{i}");
+        w.remove(ops::find(&volume, &p).unwrap()).unwrap();
+        touched.insert(p);
+    }
+    let folder = ops::find(&volume, "vol-snap/d").unwrap();
+    for i in 0..30u64 {
+        let d = data(i * 1700, 100 + i);
+        w.create_file(
+            folder,
+            &format!("new{i}"),
+            &mut d.reader(),
+            d.len,
+            &times,
+            &mut |_| ControlFlow::Continue(()),
+        )
+        .unwrap();
+        touched.insert(format!("vol-snap/d/new{i}"));
+    }
+    // And the whole of one file's twin: removed in one tree, still in the other.
+    w.remove(ops::find(&volume, "vol/d/f1500").unwrap())
+        .unwrap();
+    touched.insert("vol/d/f1500".to_string());
+    clean(&volume).unwrap_or_else(|e| panic!("after both sides' changes: {e}"));
+    w.close().unwrap();
+    let again = mount_writable(target).unwrap();
+    clean(&again).unwrap_or_else(|e| panic!("after reopening: {e}"));
+    let mut now = Vec::new();
+    walk(&again, again.root(), "", &mut now);
+    let now: BTreeMap<String, String> = now.into_iter().map(|(p, h, _)| (p, h)).collect();
+    for (p, h) in &before {
+        if touched.contains(p) {
+            continue;
+        }
+        assert_eq!(now.get(p), Some(h), "{p} changed or vanished");
+    }
+    assert!(
+        now.get("vol/d/f10")
+            .is_some_and(|h| h != &before["vol/d/f10"])
+    );
+    assert!(!now.contains_key("vol/d/f20") && now.contains_key("vol-snap/d/f20"));
+    assert!(now.contains_key("vol-snap/d/new3") && !now.contains_key("vol/d/new3"));
+    let list: String = now
+        .iter()
+        .map(|(p, hash)| format!("{hash}  {p}\n"))
+        .collect();
+    std::fs::write(format!("{path}.sha256"), list).unwrap();
+}

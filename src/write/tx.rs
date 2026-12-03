@@ -15,8 +15,9 @@ use super::super::sb::Superblock;
 use super::super::tree::{Key, Trees};
 use super::commit::{Commit, RawSuper};
 use super::roots::{ROOT_TREE_ID, Roots};
+use super::share::{copy_of_shared, shareable};
 use super::space::{Space, settle};
-use super::txn::{CHUNK_TREE_ID, Txn};
+use super::txn::{CHUNK_TREE_ID, Event, Fate, Txn};
 use atlas_fs_core::error::Result;
 use atlas_fs_core::io::block::BlockTarget;
 
@@ -74,13 +75,46 @@ impl Tx {
         }
     }
 
+    /// Accounts the blocks the edits since the last call copied, before the
+    /// operation goes on to drop or add references of its own: a copy of a
+    /// shared leaf gives its data extents references that keep them alive.
+    fn settle_shares(&mut self) -> Result<()> {
+        loop {
+            let events = self.txn.take_events();
+            if events.is_empty() {
+                return Ok(());
+            }
+            for event in events {
+                let event = match event {
+                    Event::Replaced {
+                        old,
+                        new,
+                        tree,
+                        fate: Fate::Pending,
+                    } if shareable(tree) => {
+                        let freed = copy_of_shared(&mut self.txn, &mut self.roots, old, tree)?;
+                        Event::Replaced {
+                            old,
+                            new,
+                            tree,
+                            fate: if freed { Fate::Freed } else { Fate::Kept },
+                        }
+                    }
+                    other => other,
+                };
+                self.txn.alloc.note(event)?;
+            }
+        }
+    }
+
     pub fn insert(&mut self, tree: u64, key: Key, data: &[u8]) -> Result<()> {
-        self.txn.insert(self.roots.tree_mut(tree)?, key, data)
+        self.txn.insert(self.roots.tree_mut(tree)?, key, data)?;
+        self.settle_shares()
     }
 
     pub fn update(&mut self, tree: u64, key: Key, data: &[u8]) -> Result<()> {
         if self.txn.update(self.roots.tree_mut(tree)?, key, data)? {
-            Ok(())
+            self.settle_shares()
         } else {
             Err(other("an item to update is missing"))
         }
@@ -88,7 +122,7 @@ impl Tx {
 
     pub fn delete(&mut self, tree: u64, key: Key) -> Result<()> {
         if self.txn.delete(self.roots.tree_mut(tree)?, key)? {
-            Ok(())
+            self.settle_shares()
         } else {
             Err(other("an item to remove is missing"))
         }

@@ -65,6 +65,18 @@ impl BlockRef {
     }
 }
 
+/// What became of the block a copy replaced, once its references are
+/// accounted ([`super::share`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fate {
+    /// Not looked at: the extent item of the old block is still to be removed.
+    Pending,
+    /// No reference left: the extent item is gone and the space is free.
+    Freed,
+    /// Another tree still uses the block.
+    Kept,
+}
+
 /// A change in which blocks the trees use, in the order it happened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Event {
@@ -73,7 +85,12 @@ pub(crate) enum Event {
     Added { bytenr: u64, level: u8, tree: u64 },
     /// Tree `tree` now uses `new` where it used the committed block `old`.
     /// Whether `old` is free afterwards depends on its other references.
-    Replaced { old: BlockRef, new: u64, tree: u64 },
+    Replaced {
+        old: BlockRef,
+        new: u64,
+        tree: u64,
+        fate: Fate,
+    },
     /// Tree `tree` no longer uses `block` (emptied, merged away, or a root
     /// that had one child). A block of this transaction's generation was
     /// never committed.
@@ -322,7 +339,12 @@ impl<A: Allocator> Txn<A> {
         let mut copy = Node::clone(&node);
         copy.move_to(new, self.generation, tree)?;
         self.dirty.insert(new, Arc::new(copy));
-        self.events.push(Event::Replaced { old, new, tree });
+        self.events.push(Event::Replaced {
+            old,
+            new,
+            tree,
+            fate: Fate::Pending,
+        });
         Ok(new)
     }
 

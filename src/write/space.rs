@@ -39,7 +39,7 @@ use super::super::tree::{self, Key, MAX_LEVEL, NodeSource, Trees};
 use super::super::{invalid, limit, other, unsupported};
 use super::roots::DEV_TREE_ID;
 use super::roots::{BLOCK_GROUP_TREE_ID, EXTENT_TREE_ID, FREE_SPACE_TREE_ID, Roots};
-use super::txn::{Allocator, BlockRef, CHUNK_TREE_ID, Event, NewChunk, Txn};
+use super::txn::{Allocator, BlockRef, CHUNK_TREE_ID, Event, Fate, NewChunk, Txn};
 use atlas_fs_core::error::{Error, Result};
 
 pub(crate) const EXTENT_ITEM: u8 = 168;
@@ -557,10 +557,23 @@ impl Space {
                 self.to_add.insert(bytenr, (level, tree));
                 self.account(tree, size);
             }
-            Event::Replaced { old, new, tree } => {
+            Event::Replaced {
+                old,
+                new,
+                tree,
+                fate,
+            } => {
                 self.to_add.insert(new, (old.level, tree));
-                self.to_remove.insert(old.bytenr, (old, tree));
-                self.retire(old.bytenr)?;
+                match fate {
+                    Fate::Pending => {
+                        self.to_remove.insert(old.bytenr, (old, tree));
+                        self.retire(old.bytenr)?;
+                    }
+                    // Its extent item went with its last reference.
+                    Fate::Freed => self.retire(old.bytenr)?,
+                    // Another tree uses it still.
+                    Fate::Kept => {}
+                }
             }
             Event::Dropped { block, tree } => {
                 self.account(tree, size.saturating_neg());

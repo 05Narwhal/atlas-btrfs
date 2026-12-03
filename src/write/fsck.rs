@@ -16,7 +16,6 @@ use super::super::bytes::{le64, u8_at};
 use super::super::inode::{FIRST_INO, dir_recs};
 use super::super::tree::{DIR_INDEX, DIR_ITEM, EXTENT_DATA, INODE_ITEM, INODE_REF, Key, Trees};
 use super::check;
-use super::dataref::DataItem;
 use super::ops::{CSUM_OBJECT, CSUM_TREE_ID, EXTENT_CSUM, InodeItem, NODATASUM, inode_refs, per};
 use super::roots::{EXTENT_TREE_ID, FS_TREE_ID};
 use super::space::{EXTENT_ITEM, FLAG_DATA};
@@ -249,21 +248,17 @@ fn extents_and_sums(tx: &Tx, used: &Used, report: &mut CheckReport) -> Result<()
     while let Some(c) = cursor.as_mut() {
         let (key, data) = c.item()?;
         if key.ty == EXTENT_ITEM && le64(data, 16)? & FLAG_DATA != 0 {
-            // Shared and keyed references: only the count is read.
-            let refs = DataItem::parse(data).map_or_else(|_| le64(data, 0), |i| Ok(i.refs))?;
-            recorded.insert((key.objectid, key.offset), refs);
+            recorded.insert((key.objectid, key.offset), le64(data, 0)?);
         }
         if !c.next()? {
             break;
         }
     }
-    for (&(at, len), &refs) in &used.refs {
+    for &(at, len) in used.refs.keys() {
         match recorded.get(&(at, len)) {
-            Some(&n) if n == refs => {}
-            Some(&n) => problem(
-                report,
-                format!("data extent {at}+{len}: {refs} file extent items, {n} references"),
-            ),
+            // How the references add up is the back-reference check of the
+            // space bookkeeping: snapshots share leaves.
+            Some(_) => {}
             None => problem(report, format!("data extent {at}+{len} has no extent item")),
         }
     }

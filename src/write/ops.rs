@@ -775,8 +775,10 @@ pub(crate) fn drop_data(tx: &mut Tx, root: u64, ino: u64) -> Result<()> {
         k.objectid == ino && k.ty == EXTENT_DATA
     })?;
     for (key, item) in items {
-        release_extent(tx, root, key, &item)?;
+        // The item goes first: a copy of a shared leaf gives its extents the
+        // references that keep them alive for the other trees.
         tx.delete(root, key)?;
+        release_extent(tx, root, key, &item)?;
     }
     Ok(())
 }

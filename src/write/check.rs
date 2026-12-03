@@ -105,25 +105,27 @@ fn all_blocks(src: &dyn NodeSource, roots: &Roots) -> Result<BTreeMap<u64, (u8, 
         out: &mut BTreeMap<u64, (u8, u64)>,
         at: u64,
         level: u8,
-        tree: u64,
     ) -> Result<()> {
         let node = src.node(at, level)?;
-        if node.owner()? != tree {
-            return Err(invalid("tree block owner", at));
+        let owner = node.owner()?;
+        // A block shared by snapshots is reached from several trees.
+        if let Some(&(was, by)) = out.get(&at) {
+            if was != level || by != owner {
+                return Err(invalid("tree block used twice", at));
+            }
+            return Ok(());
         }
-        if out.insert(at, (level, tree)).is_some() {
-            return Err(invalid("tree block used twice", at));
-        }
+        out.insert(at, (level, owner));
         if node.level > 0 {
             for i in 0..node.len() {
-                down(src, out, node.child(i)?, node.level.saturating_sub(1), tree)?;
+                down(src, out, node.child(i)?, node.level.saturating_sub(1))?;
             }
         }
         Ok(())
     }
     let mut out = BTreeMap::new();
     for tree in roots.all() {
-        down(src, &mut out, tree.root.bytenr, tree.root.level, tree.id)?;
+        down(src, &mut out, tree.root.bytenr, tree.root.level)?;
     }
     Ok(out)
 }
@@ -143,6 +145,7 @@ pub(crate) fn space(
     roots: &Roots,
     expect_used: Option<u64>,
 ) -> Result<()> {
+    backrefs(src, roots)?;
     let blocks = all_blocks(src, roots)?;
     let node_size = u64::from(trees.superblock().node_size);
     let mut extents: Vec<(u64, u64)> = Vec::new();
@@ -158,13 +161,11 @@ pub(crate) fn space(
                     .copied()
                     .ok_or_else(|| invalid("extent item for no tree block", key.objectid))?;
                 let node = src.node(key.objectid, level)?;
+                let _ = owner;
+                // The references are judged by `backrefs`.
                 let ok = u64::from(level) == key.offset
-                    && data.len() == 33
-                    && le64(data, 0)? == 1
                     && le64(data, 8)? == node.generation()?
-                    && le64(data, 16)? == space::FLAG_TREE_BLOCK
-                    && u8_at(data, 24)? == space::TREE_BLOCK_REF
-                    && le64(data, 25)? == owner;
+                    && le64(data, 16)? & space::FLAG_TREE_BLOCK != 0;
                 if !ok {
                     return Err(invalid("extent item of a tree block", key.objectid));
                 }
@@ -222,6 +223,162 @@ pub(crate) fn space(
         && space.bytes_used() != used
     {
         return Err(invalid("superblock bytes_used", used));
+    }
+    Ok(())
+}
+
+/// Checks every back-reference of every extent against the trees: walking
+/// each tree from its root item, a block's pointers to its children (and a
+/// leaf's file extent items) are references of the kind the block's own
+/// extent flags say, `SHARED_*` by the block when it has `FULL_BACKREF`, else
+/// by its owner. What this expects is what the extent items must list, inline
+/// and as items of their own, and nothing else.
+pub(crate) fn backrefs(src: &dyn NodeSource, roots: &Roots) -> Result<()> {
+    use super::refs::{
+        EXTENT_DATA_REF, EXTENT_ITEM, Extent, FLAG_FULL_BACKREF, METADATA_ITEM, Ref,
+        SHARED_BLOCK_REF, SHARED_DATA_REF, TREE_BLOCK_REF,
+    };
+    type Refs = BTreeMap<String, u32>;
+    fn name(r: Ref) -> String {
+        format!("{r:?}")
+    }
+    fn add(map: &mut BTreeMap<(u64, u8, u64), Refs>, key: (u64, u8, u64), r: Ref, n: u32) {
+        let slot = map.entry(key).or_default().entry(name(r)).or_insert(0);
+        *slot = slot.saturating_add(n);
+    }
+    // What the extent tree lists.
+    let mut have: BTreeMap<(u64, u8, u64), Refs> = BTreeMap::new();
+    let mut full: HashSet<u64> = HashSet::new();
+    let mut totals: BTreeMap<(u64, u8, u64), u64> = BTreeMap::new();
+    let mut at: Option<(u64, u8, u64)> = None;
+    let mut cursor = tree::seek_ge(src, roots.get(EXTENT_TREE_ID)?.root, Key::new(0, 0, 0))?;
+    while let Some(c) = cursor.as_mut() {
+        let (key, data) = c.item()?;
+        match key.ty {
+            EXTENT_ITEM | METADATA_ITEM => {
+                let item = Extent::parse(data)?;
+                let id = (key.objectid, key.ty, key.offset);
+                at = Some(id);
+                if key.ty == METADATA_ITEM && item.flags & FLAG_FULL_BACKREF != 0 {
+                    full.insert(key.objectid);
+                }
+                have.entry(id).or_default();
+                for (r, n) in &item.inline {
+                    add(&mut have, id, *r, *n);
+                }
+                // The keyed references follow and are added as they come.
+                totals.insert(id, item.refs);
+            }
+            TREE_BLOCK_REF | SHARED_BLOCK_REF | EXTENT_DATA_REF | SHARED_DATA_REF => {
+                let id = at.filter(|a| a.0 == key.objectid).ok_or_else(|| {
+                    invalid("a reference item without its extent item", key.objectid)
+                })?;
+                let (r, n) = match key.ty {
+                    TREE_BLOCK_REF => (Ref::Tree(key.offset), 1),
+                    SHARED_BLOCK_REF => (Ref::SharedBlock(key.offset), 1),
+                    SHARED_DATA_REF => (
+                        Ref::SharedData(key.offset),
+                        super::super::bytes::le32(data, 0)?,
+                    ),
+                    _ => (
+                        Ref::Data(super::dataref::DataRef {
+                            root: le64(data, 0)?,
+                            ino: le64(data, 8)?,
+                            offset: le64(data, 16)?,
+                        }),
+                        super::super::bytes::le32(data, 24)?,
+                    ),
+                };
+                add(&mut have, id, r, n);
+            }
+            _ => {}
+        }
+        if !c.next()? {
+            break;
+        }
+    }
+    // What the trees say.
+    let mut want: BTreeMap<(u64, u8, u64), Refs> = BTreeMap::new();
+    let mut seen: HashSet<u64> = HashSet::new();
+    fn walk(
+        src: &dyn NodeSource,
+        full: &HashSet<u64>,
+        want: &mut BTreeMap<(u64, u8, u64), Refs>,
+        seen: &mut HashSet<u64>,
+        bytenr: u64,
+        level: u8,
+    ) -> Result<()> {
+        if !seen.insert(bytenr) {
+            return Ok(());
+        }
+        let node = src.node(bytenr, level)?;
+        let owner = node.owner()?;
+        let by = full.contains(&bytenr);
+        for i in 0..node.len() {
+            if node.level > 0 {
+                let child = node.child(i)?;
+                let below = node.level.saturating_sub(1);
+                let r = if by {
+                    Ref::SharedBlock(bytenr)
+                } else {
+                    Ref::Tree(owner)
+                };
+                add(want, (child, METADATA_ITEM, u64::from(below)), r, 1);
+                walk(src, full, want, seen, child, below)?;
+            } else {
+                let (key, item) = node.item(i)?;
+                if key.ty != tree::EXTENT_DATA || item.len() < 53 || u8_at(item, 20)? == 0 {
+                    continue;
+                }
+                let (disk, len, inside) = (le64(item, 21)?, le64(item, 29)?, le64(item, 37)?);
+                if disk == 0 {
+                    continue;
+                }
+                let r = if by {
+                    Ref::SharedData(bytenr)
+                } else {
+                    Ref::Data(super::dataref::DataRef {
+                        root: owner,
+                        ino: key.objectid,
+                        offset: key.offset.wrapping_sub(inside),
+                    })
+                };
+                add(want, (disk, EXTENT_ITEM, len), r, 1);
+            }
+        }
+        Ok(())
+    }
+    for t in roots.all() {
+        add(
+            &mut want,
+            (t.root.bytenr, METADATA_ITEM, u64::from(t.root.level)),
+            Ref::Tree(t.id),
+            1,
+        );
+        walk(
+            src,
+            &full,
+            &mut want,
+            &mut seen,
+            t.root.bytenr,
+            t.root.level,
+        )?;
+    }
+    for (id, refs) in &have {
+        let listed: u64 = refs.values().map(|&n| u64::from(n)).sum();
+        if totals.get(id) != Some(&listed) {
+            return Err(invalid("an extent item's reference count", id.0));
+        }
+    }
+    for (id, refs) in &have {
+        if want.get(id) != Some(refs) {
+            return Err(invalid("back-references of an extent", id.0));
+        }
+    }
+    for id in want.keys() {
+        if !have.contains_key(id) {
+            return Err(invalid("an extent used and not recorded", id.0));
+        }
     }
     Ok(())
 }
