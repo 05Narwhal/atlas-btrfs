@@ -507,3 +507,94 @@ fn the_fuzz_harness_takes_scripts() {
         crate::fuzz_write::run(&clean);
     }
 }
+
+/// What `set_mode`, `set_owner` and `set_times` changed, read back.
+fn unix_state(volume: &Btrfs, node: atlas_fs_core::fs::NodeId) -> (u16, u32, u32, Option<i64>) {
+    let meta = volume.metadata(node).unwrap();
+    let owner = meta.owner.unwrap();
+    (
+        owner.mode & 0o7777,
+        owner.user,
+        owner.group,
+        meta.modified.map(|t| t.unix_nanos() / 1_000_000_000),
+    )
+}
+
+/// Each of the three one-transaction changes (mode, owner, dates) is on the volume
+/// or not, whatever the cut: never a half-changed item, and the volume checks clean.
+fn unix_cuts(mode: CutMode, label: &str) {
+    let mut kept = BTreeMap::new();
+    let (target, volume) = open(empty());
+    file(writer(&volume), volume.root(), "f", b"some data");
+    writer(&volume).close().unwrap();
+    let start = target.snapshot();
+    let node = volume.lookup(volume.root(), "f").unwrap().unwrap();
+    let old = unix_state(&volume, node);
+    let new = (0o640u16, 1234u32, 4321u32, Some(1_700_000_000i64));
+    drop(volume);
+    let found = run_crash_cuts(
+        mode,
+        &mut || start.clone(),
+        &mut |device: Arc<dyn BlockTarget>| {
+            let volume = mount_writable(device)?;
+            let node = volume.lookup(volume.root(), "f")?.unwrap();
+            let w = writer(&volume);
+            w.set_mode(node, u32::from(new.0))?;
+            w.set_owner(node, new.1, new.2)?;
+            w.set_times(
+                node,
+                &atlas_fs_core::fs::SetTimes {
+                    modified: Some(atlas_fs_core::fs::Timestamp::from_unix_nanos(
+                        new.3.unwrap() * 1_000_000_000,
+                    )),
+                    ..Default::default()
+                },
+            )?;
+            w.close()
+        },
+        &mut |_, image| {
+            let supers = [0x1_0000usize, 0x400_0000]
+                .iter()
+                .flat_map(|&at| image[at..at + 4096].to_vec())
+                .collect::<Vec<u8>>();
+            kept.insert(supers, image.to_vec());
+            let volume = mount_writable(Arc::new(MemTarget::new(image.to_vec())))
+                .map_err(|e| e.to_string())?;
+            clean(&volume)?;
+            let node = volume
+                .lookup(volume.root(), "f")
+                .map_err(|e| e.to_string())?
+                .ok_or("the file is gone")?;
+            let seen = unix_state(&volume, node);
+            let ok = (seen.0 == old.0 || seen.0 == new.0)
+                && ((seen.1, seen.2) == (old.1, old.2) || (seen.1, seen.2) == (new.1, new.2))
+                && (seen.3 == old.3 || seen.3 == new.3);
+            if ok {
+                Ok(())
+            } else {
+                Err(format!("neither old {old:?} nor new {new:?} in {seen:?}"))
+            }
+        },
+    )
+    .unwrap();
+    assert!(found.is_clean(), "unix changes: {found}");
+    if let Some(folder) = std::env::var_os("DISK_ATLAS_BTRFS_CUTS") {
+        for (i, image) in kept.values().enumerate() {
+            std::fs::write(
+                std::path::Path::new(&folder).join(format!("cut-mode-owner-dates-{label}-{i}.img")),
+                image,
+            )
+            .unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_cut_in_a_mode_owner_or_date_change_leaves_each_old_or_new() {
+    unix_cuts(CutMode::Fail, "fail");
+}
+
+#[test]
+fn a_torn_write_in_a_mode_owner_or_date_change_leaves_each_old_or_new() {
+    unix_cuts(CutMode::TearSector, "torn");
+}
