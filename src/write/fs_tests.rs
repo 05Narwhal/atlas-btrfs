@@ -598,3 +598,39 @@ fn a_cut_in_a_mode_owner_or_date_change_leaves_each_old_or_new() {
 fn a_torn_write_in_a_mode_owner_or_date_change_leaves_each_old_or_new() {
     unix_cuts(CutMode::TearSector, "torn");
 }
+
+/// `DISK_ATLAS_BTRFS_REFUSE=<folder>`: `noskinny.img` (`mkfs.btrfs -O
+/// ^skinny-metadata`) and `nofst.img` (`-O ^free-space-tree`, the free space
+/// cache v1) are read but not written, with the words the app shows.
+#[test]
+#[ignore = "reads the images in DISK_ATLAS_BTRFS_REFUSE"]
+fn older_volumes_are_refused_for_writing() {
+    let folder = std::env::var("DISK_ATLAS_BTRFS_REFUSE").expect("DISK_ATLAS_BTRFS_REFUSE");
+    for (name, words) in [
+        (
+            "noskinny.img",
+            "writing an older Btrfs volume (without skinny metadata): write it on Linux",
+        ),
+        (
+            "nofst.img",
+            "writing a Btrfs volume without the free space tree (enable it on Linux first)",
+        ),
+    ] {
+        let path = std::path::Path::new(&folder).join(name);
+        let target = Arc::new(
+            atlas_fs_core::io::file::FileTarget::open(&path)
+                .unwrap_or_else(|e| panic!("{name}: {e}")),
+        );
+        // Reading still works.
+        let read = mount(target.clone()).unwrap_or_else(|e| panic!("{name} reads: {e}"));
+        assert!(read.root().0 != 0, "{name}");
+        let refused = match mount_writable(target) {
+            Ok(_) => panic!("{name} was opened for writing"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(refused, Error::Unsupported(_)) && refused.to_string().contains(words),
+            "{name}: {refused}"
+        );
+    }
+}
