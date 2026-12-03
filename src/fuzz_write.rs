@@ -193,13 +193,13 @@ fn damage(base: &Base, target: &Overlay, input: &mut Input<'_>) -> usize {
         let pick = input.word();
         let spot = input.word();
         let flip = input.byte() | 1;
-        let (places, len): (Vec<usize>, usize) = if pick % 8 == 0 {
+        let (places, len): (Vec<usize>, usize) = if pick.is_multiple_of(8) {
             (vec![SUPER_AT], 4096)
         } else {
             (base.blocks[pick % base.blocks.len()].clone(), base.node)
         };
         // Half the changes land where headers and item tables are.
-        let within = if spot % 2 == 0 {
+        let within = if spot.is_multiple_of(2) {
             0x30 + (spot / 2) % 0x300
         } else {
             0x20 + (spot / 2) % (len - 0x20)
