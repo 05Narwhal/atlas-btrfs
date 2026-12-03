@@ -901,6 +901,57 @@ fn reference_images_pass_the_check() {
     assert!(seen > 0);
 }
 
+/// Data extents through the space bookkeeping, judged by the oracle only (the
+/// file extent items that make them reachable are B3's).
+fn data_round_trip(
+    txn: &mut Txn<super::space::Space>,
+    roots: &mut super::roots::Roots,
+    trees: &Trees,
+) {
+    use super::dataref::{DataRef, add_data_ref, drop_data_ref};
+    use super::space::settle;
+    let before = txn.alloc.bytes_used();
+    let mut got = Vec::new();
+    for i in 0..40u64 {
+        let len = 4096 * (1 + i % 7);
+        let at = txn.alloc.alloc_data(len).unwrap();
+        let r = DataRef {
+            root: 5,
+            ino: 257 + i,
+            offset: 0,
+        };
+        add_data_ref(txn, roots, at, len, r, 1).unwrap();
+        if i % 4 == 0 {
+            add_data_ref(
+                txn,
+                roots,
+                at,
+                len,
+                DataRef {
+                    root: 5,
+                    ino: 400 + i,
+                    offset: 4096,
+                },
+                1,
+            )
+            .unwrap();
+        }
+        got.push((at, len, r, i % 4 == 0));
+    }
+    settle(txn, roots).unwrap();
+    check::space(txn, trees, roots, None).unwrap_or_else(|e| panic!("after adding data: {e}"));
+    assert!(txn.alloc.bytes_used() > before);
+    for (at, len, r, two) in got {
+        let last = drop_data_ref(txn, roots, at, len, r, 1).unwrap();
+        assert_eq!(last, !two);
+        if last {
+            txn.alloc.release_data(at, len, true).unwrap();
+        }
+    }
+    settle(txn, roots).unwrap();
+    check::space(txn, trees, roots, None).unwrap_or_else(|e| panic!("after dropping data: {e}"));
+}
+
 /// The fs tree of an image `mkfs.btrfs` made, edited through the space
 /// bookkeeping: the extent tree, block group items, free space tree and root
 /// items follow, and the superblocks point at the result, so the outside
@@ -952,6 +1003,10 @@ fn b2_edit_an_image() {
             txn.insert(&mut fs, key, &data).unwrap();
         }
         *roots.tree_mut(FS_TREE_ID).unwrap() = fs;
+        if std::env::var("DISK_ATLAS_BTRFS_B2_DATA").is_ok() {
+            data_round_trip(&mut txn, &mut roots, &trees);
+            return;
+        }
         settle(&mut txn, &mut roots).unwrap();
         check::space(&txn, &trees, &roots, Some(txn.alloc.bytes_used()))
             .unwrap_or_else(|e| panic!("round {round}: after settling: {e}"));

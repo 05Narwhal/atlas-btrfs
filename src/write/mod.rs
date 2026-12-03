@@ -6,6 +6,7 @@
 //! groups, free space tree).
 
 pub(crate) mod check;
+pub(crate) mod dataref;
 mod node;
 pub(crate) mod roots;
 pub(crate) mod space;

@@ -1138,3 +1138,33 @@ mod tests {
         assert!(again.is_empty());
     }
 }
+
+impl Space {
+    /// Takes `len` bytes (a multiple of the sector size) of data space, in
+    /// one piece. The caller records the extent with
+    /// [`super::dataref::add_data_ref`] before [`settle`].
+    pub fn alloc_data(&mut self, len: u64) -> Result<u64> {
+        if len == 0 || len.checked_rem(self.sector) != Some(0) {
+            return Err(invalid("data extent length", len));
+        }
+        let sector = self.sector;
+        self.take(TYPE_DATA, len, sector)
+    }
+
+    /// Gives back a data extent. A committed extent stays out of reach until
+    /// the commit; one made in this transaction (`fresh`) is reusable now.
+    pub fn release_data(&mut self, at: u64, len: u64, fresh: bool) -> Result<()> {
+        let g = self.group_of(at)?;
+        if at.saturating_add(len) > g.end() {
+            return Err(invalid("data extent end", at.saturating_add(len)));
+        }
+        if fresh {
+            add_range(&mut g.free, at, len)?;
+        } else {
+            add_range(&mut g.retired, at, len)?;
+        }
+        g.used = g.used.saturating_sub(len);
+        g.dirty = true;
+        Ok(())
+    }
+}
