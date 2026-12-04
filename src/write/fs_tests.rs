@@ -786,3 +786,188 @@ fn edit_a_reflink_image() {
         .collect();
     std::fs::write(format!("{path}.sha256"), list).unwrap();
 }
+
+// ---- cuts in a volume with a snapshot ------------------------------------
+
+/// `mkfs.btrfs` on 109 MiB with `vol` (random files, a reflinked pair, zstd
+/// files) and its snapshot `snap`: `src/fixtures/make_share_fixture.sh`.
+fn shared() -> Vec<u8> {
+    unpack(include_bytes!("../fixtures/shared-writable.img.zst"))
+}
+
+/// Every file of the volume, with its hash.
+fn listing(volume: &Btrfs) -> BTreeMap<String, String> {
+    let mut found = Vec::new();
+    walk(volume, volume.root(), "", &mut found);
+    found.into_iter().map(|(p, h, _)| (p, h)).collect()
+}
+
+type Res = atlas_fs_core::error::Result<()>;
+type Step = Box<dyn Fn(&Btrfs, &dyn FileSystemWrite) -> Res>;
+
+fn plain(len: u64, seed: u64) -> ops::Data {
+    ops::Data { len, seed }
+}
+
+fn remove_step(path: &'static str) -> Step {
+    Box::new(move |volume, w| w.remove(ops::find(volume, path)?))
+}
+
+fn overwrite_step(path: &'static str, data: ops::Data) -> Step {
+    Box::new(move |volume, w| {
+        w.overwrite(
+            ops::find(volume, path)?,
+            &mut data.reader(),
+            data.len,
+            &NewTimes::default(),
+            &mut |_| ControlFlow::Continue(()),
+        )
+    })
+}
+
+fn create_step(dir: &'static str, name: &'static str, data: ops::Data) -> Step {
+    Box::new(move |volume, w| {
+        w.create_file(
+            ops::find(volume, dir)?,
+            name,
+            &mut data.reader(),
+            data.len,
+            &NewTimes::default(),
+            &mut |_| ControlFlow::Continue(()),
+        )
+        .map(|_| ())
+    })
+}
+
+/// The changes the cuts run through. Each step is one transaction, so a cut
+/// may leave the volume after any of them.
+fn shared_ops() -> Vec<(&'static str, Vec<Step>)> {
+    vec![
+        (
+            // Files in shared leaves, a compressed one, the twin of a
+            // reflinked file, in both trees.
+            "remove",
+            [
+                "vol/d/f3",
+                "vol/d/f4",
+                "vol/z/c2",
+                "vol/big-twin",
+                "snap/d/f7",
+                "snap/z/c5",
+                "snap/d/f40",
+            ]
+            .into_iter()
+            .map(remove_step)
+            .collect(),
+        ),
+        (
+            "overwrite",
+            vec![
+                overwrite_step("vol/big", plain(70_000, 1)),
+                overwrite_step("snap/d/f10", plain(9_000, 2)),
+                overwrite_step("vol/z/c3", plain(30_000, 3)),
+                overwrite_step("snap/big-twin", plain(1_000, 4)),
+            ],
+        ),
+        (
+            "create",
+            vec![
+                Box::new(|volume, w| {
+                    for tree in ["vol", "snap"] {
+                        let dir = ops::find(volume, &format!("{tree}/d"))?;
+                        w.create_dir(dir, "new", &NewTimes::default())?;
+                    }
+                    Ok(())
+                }),
+                create_step("vol/d/new", "n0", plain(2_000, 0)),
+                create_step("vol/d/new", "n1", plain(5_000, 1)),
+                create_step("snap/d/new", "n0", plain(40_000, 2)),
+                create_step("snap/d/new", "n1", plain(11_000, 3)),
+            ],
+        ),
+        (
+            "rename-and-mix",
+            vec![
+                Box::new(|volume, w| {
+                    let dir = ops::find(volume, "vol/z")?;
+                    w.rename(ops::find(volume, "vol/d/f20")?, dir, "moved")
+                }),
+                remove_step("snap/d/f20"),
+                create_step("snap/z", "late", plain(5_000, 9)),
+            ],
+        ),
+    ]
+}
+
+fn run_steps(volume: &Btrfs, steps: &[Step]) -> Res {
+    let w = writer(volume);
+    for step in steps {
+        step(volume, w)?;
+    }
+    w.close()
+}
+
+fn shared_cuts(mode: CutMode, label: &str) {
+    let start = shared();
+    let first = listing(&mount(Arc::new(MemTarget::new(start.clone()))).unwrap());
+    for (name, steps) in shared_ops() {
+        // The volume after each step: the states a cut may leave.
+        let (target, volume) = open(&start);
+        let mut states = vec![first.clone()];
+        for step in &steps {
+            step(&volume, writer(&volume)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            clean(&volume).unwrap_or_else(|e| panic!("{name}: {e}"));
+            states.push(listing(&volume));
+        }
+        assert_ne!(states.first(), states.last(), "{name} changed nothing");
+        let finished = {
+            writer(&volume).close().unwrap();
+            target.snapshot()
+        };
+        let mut kept = BTreeMap::new();
+        let found = run_crash_cuts(
+            mode,
+            &mut || start.clone(),
+            &mut |device: Arc<dyn BlockTarget>| run_steps(&mount_writable(device)?, &steps),
+            &mut |_, image| {
+                let supers = [0x1_0000usize, 0x400_0000]
+                    .iter()
+                    .flat_map(|&at| image[at..at + 4096].to_vec())
+                    .collect::<Vec<u8>>();
+                kept.insert(supers, image.to_vec());
+                let volume = mount_writable(Arc::new(MemTarget::new(image.to_vec())))
+                    .map_err(|e| e.to_string())?;
+                clean(&volume)?;
+                let seen = listing(&volume);
+                if states.contains(&seen) {
+                    Ok(())
+                } else {
+                    Err("none of the states between the steps".to_string())
+                }
+            },
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(found.is_clean(), "{name} ({label}): {found}");
+        if let Some(folder) = std::env::var_os("DISK_ATLAS_BTRFS_CUTS") {
+            let folder = std::path::Path::new(&folder);
+            for (i, image) in kept.values().enumerate() {
+                std::fs::write(
+                    folder.join(format!("cut-shared-{name}-{label}-{i}.img")),
+                    image,
+                )
+                .unwrap();
+            }
+            std::fs::write(folder.join(format!("done-shared-{name}.img")), finished).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_cut_in_a_volume_with_a_snapshot_leaves_a_state_between_the_steps() {
+    shared_cuts(CutMode::Fail, "fail");
+}
+
+#[test]
+fn a_torn_write_in_a_volume_with_a_snapshot_leaves_a_state_between_the_steps() {
+    shared_cuts(CutMode::TearSector, "torn");
+}
