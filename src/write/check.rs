@@ -145,7 +145,19 @@ pub(crate) fn space(
     roots: &Roots,
     expect_used: Option<u64>,
 ) -> Result<()> {
-    backrefs(src, roots)?;
+    space_with(src, trees, roots, expect_used, true)
+}
+
+/// As [`space`]; with `files` false the data extents are not held to the
+/// file extent items (a test that adds references no file names).
+pub(crate) fn space_with(
+    src: &dyn NodeSource,
+    trees: &Trees,
+    roots: &Roots,
+    expect_used: Option<u64>,
+    files: bool,
+) -> Result<()> {
+    backrefs(src, roots, files)?;
     let blocks = all_blocks(src, roots)?;
     let node_size = u64::from(trees.superblock().node_size);
     let mut extents: Vec<(u64, u64)> = Vec::new();
@@ -233,7 +245,7 @@ pub(crate) fn space(
 /// extent flags say, `SHARED_*` by the block when it has `FULL_BACKREF`, else
 /// by its owner. What this expects is what the extent items must list, inline
 /// and as items of their own, and nothing else.
-pub(crate) fn backrefs(src: &dyn NodeSource, roots: &Roots) -> Result<()> {
+pub(crate) fn backrefs(src: &dyn NodeSource, roots: &Roots, files: bool) -> Result<()> {
     use super::refs::{
         EXTENT_DATA_REF, EXTENT_ITEM, Extent, FLAG_FULL_BACKREF, METADATA_ITEM, Ref,
         SHARED_BLOCK_REF, SHARED_DATA_REF, TREE_BLOCK_REF,
@@ -371,6 +383,9 @@ pub(crate) fn backrefs(src: &dyn NodeSource, roots: &Roots) -> Result<()> {
         }
     }
     for (id, refs) in &have {
+        if !files && id.1 == EXTENT_ITEM {
+            continue;
+        }
         if want.get(id) != Some(refs) {
             return Err(invalid("back-references of an extent", id.0));
         }

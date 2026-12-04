@@ -111,7 +111,7 @@ fn kernel_made_extent_items_round_trip() {
     }
     assert!(items > 0 && several > 0, "items {items}, several {several}");
     // The oracle holds the kernel's own reference layout to be right.
-    super::check::backrefs(&trees, &roots).unwrap();
+    super::check::backrefs(&trees, &roots, true).unwrap();
     #[allow(clippy::print_stdout)]
     {
         println!(

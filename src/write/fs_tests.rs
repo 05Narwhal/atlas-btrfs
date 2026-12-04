@@ -726,3 +726,63 @@ fn edit_a_snapshot_image() {
         .collect();
     std::fs::write(format!("{path}.sha256"), list).unwrap();
 }
+
+/// `DISK_ATLAS_BTRFS_KEYED=<image>`: `orig` reflinked 150 times in the
+/// top volume and 40 times in its snapshot `snap`, so that its extent keeps
+/// most references as items of their own. The clones go one by one, the
+/// original is overwritten, and what is left must still read as before.
+#[test]
+#[ignore = "edits the image named by DISK_ATLAS_BTRFS_KEYED"]
+fn edit_a_reflink_image() {
+    let path = std::env::var("DISK_ATLAS_BTRFS_KEYED").expect("DISK_ATLAS_BTRFS_KEYED");
+    let target =
+        Arc::new(atlas_fs_core::io::file::FileTarget::open(std::path::Path::new(&path)).unwrap());
+    let volume = mount_writable(target.clone()).unwrap();
+    let w = writer(&volume);
+    let mut before = Vec::new();
+    walk(&volume, volume.root(), "", &mut before);
+    let before: BTreeMap<String, String> = before.into_iter().map(|(p, h, _)| (p, h)).collect();
+    let times = NewTimes::default();
+    let mut gone = std::collections::BTreeSet::new();
+    for i in (1..=150).rev().step_by(2) {
+        let p = format!("clone{i}");
+        w.remove(ops::find(&volume, &p).unwrap()).unwrap();
+        gone.insert(p);
+    }
+    for i in 1..=40 {
+        let p = format!("snap/late{i}");
+        w.remove(ops::find(&volume, &p).unwrap()).unwrap();
+        gone.insert(p);
+    }
+    clean(&volume).unwrap_or_else(|e| panic!("after the clones went: {e}"));
+    let d = ops::Data {
+        len: 50_000,
+        seed: 3,
+    };
+    w.overwrite(
+        ops::find(&volume, "orig").unwrap(),
+        &mut d.reader(),
+        d.len,
+        &times,
+        &mut |_| ControlFlow::Continue(()),
+    )
+    .unwrap();
+    clean(&volume).unwrap_or_else(|e| panic!("after the original was overwritten: {e}"));
+    w.close().unwrap();
+    let again = mount(target).unwrap();
+    let mut now = Vec::new();
+    walk(&again, again.root(), "", &mut now);
+    let now: BTreeMap<String, String> = now.into_iter().map(|(p, h, _)| (p, h)).collect();
+    for (p, h) in &before {
+        if gone.contains(p) || p == "orig" {
+            continue;
+        }
+        assert_eq!(now.get(p), Some(h), "{p} changed or vanished");
+    }
+    assert!(gone.iter().all(|p| !now.contains_key(p)));
+    let list: String = now
+        .iter()
+        .map(|(p, hash)| format!("{hash}  {p}\n"))
+        .collect();
+    std::fs::write(format!("{path}.sha256"), list).unwrap();
+}

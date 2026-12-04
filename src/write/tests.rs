@@ -949,7 +949,8 @@ fn data_round_trip(
         got.push((at, len, r, i % 4 == 0));
     }
     settle(txn, roots).unwrap();
-    check::space(txn, trees, roots, None).unwrap_or_else(|e| panic!("after adding data: {e}"));
+    check::space_with(txn, trees, roots, None, false)
+        .unwrap_or_else(|e| panic!("after adding data: {e}"));
     assert!(txn.alloc.bytes_used() > before);
     for (at, len, r, two) in got {
         let last = drop_data_ref(txn, roots, at, len, r, 1).unwrap();
@@ -961,7 +962,8 @@ fn data_round_trip(
     assert!(drop_data_ref(txn, roots, big, big_len, big_ref, 1).unwrap());
     txn.alloc.release_data(big, big_len, true).unwrap();
     settle(txn, roots).unwrap();
-    check::space(txn, trees, roots, None).unwrap_or_else(|e| panic!("after dropping data: {e}"));
+    check::space_with(txn, trees, roots, None, false)
+        .unwrap_or_else(|e| panic!("after dropping data: {e}"));
 }
 
 /// The fs tree of an image `mkfs.btrfs` made, edited through the space
