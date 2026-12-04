@@ -102,7 +102,7 @@ fn data(len: u64, fill: u8) -> impl Read {
     std::io::repeat(fill).take(len)
 }
 
-const KINDS: [(&[u8], ChecksumKind); 4] = [
+const KINDS: [(&[u8], ChecksumKind); 5] = [
     (
         include_bytes!("fixtures/empty-writable.img.zst"),
         ChecksumKind::Crc32c,
@@ -118,6 +118,12 @@ const KINDS: [(&[u8], ChecksumKind); 4] = [
     (
         include_bytes!("fixtures/empty-writable-blake2.img.zst"),
         ChecksumKind::Blake2b,
+    ),
+    // A volume with a snapshot, reflinks and zstd files: shared tree blocks
+    // and data extents (`fixtures/make_share_fixture.sh`).
+    (
+        include_bytes!("fixtures/shared-writable.img.zst"),
+        ChecksumKind::Crc32c,
     ),
 ];
 
@@ -165,9 +171,9 @@ fn build(packed: &[u8], csum: ChecksumKind) -> Base {
 }
 
 fn base(kind: usize) -> &'static Base {
-    static BASES: [OnceLock<Base>; 4] = [const { OnceLock::new() }; 4];
-    let (packed, csum) = KINDS[kind % 4];
-    BASES[kind % 4].get_or_init(|| build(packed, csum))
+    static BASES: [OnceLock<Base>; 5] = [const { OnceLock::new() }; 5];
+    let (packed, csum) = KINDS[kind % 5];
+    BASES[kind % 5].get_or_init(|| build(packed, csum))
 }
 
 struct Input<'a>(&'a [u8]);
@@ -217,7 +223,7 @@ fn damage(base: &Base, target: &Overlay, input: &mut Input<'_>) -> usize {
     changes
 }
 
-const NAMES: [&str; 8] = [
+const NAMES: [&str; 17] = [
     "d",
     "e",
     "f",
@@ -226,6 +232,15 @@ const NAMES: [&str; 8] = [
     "n",
     "m",
     "a-longer-name-for-an-item",
+    "vol",
+    "snap",
+    "z",
+    "big",
+    "big-twin",
+    "f3",
+    "f4",
+    "c2",
+    "f10",
 ];
 
 fn pick_node(volume: &dyn FileSystem, input: &mut Input<'_>) -> NodeId {
@@ -277,8 +292,15 @@ fn step(volume: &dyn FileSystem, w: &dyn FileSystemWrite, input: &mut Input<'_>)
 /// One run of the fuzz target.
 pub fn run(bytes: &[u8]) {
     let mut input = Input(bytes);
-    // Mostly crc32c; the other kinds one time in eight each.
-    let base = base(usize::from(input.byte() % 8).saturating_sub(4));
+    // Half crc32c; the other kinds one time in ten each, the volume with a
+    // snapshot two in ten.
+    let base = base(match input.byte() % 10 {
+        0..=3 => 0,
+        4 => 1,
+        5 => 2,
+        6 => 3,
+        _ => 4,
+    });
     let target = Arc::new(Overlay {
         base: &base.image,
         pages: Mutex::new(HashMap::new()),
