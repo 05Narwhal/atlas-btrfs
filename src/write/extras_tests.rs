@@ -818,3 +818,125 @@ fn edit_a_links_image() {
     assert_eq!(state(&again), state(&v));
     std::fs::write(format!("{path}.state"), state(&again).join("\n")).unwrap();
 }
+
+/// `DISK_ATLAS_BTRFS_SHARE_EXTRAS=<image>`: a kernel-made volume `vol` with its
+/// snapshot `vol-snap` (`mkvol.sh`), whose leaves are shared. Attributes, names
+/// and symbolic links are changed in each tree, so that the leaves holding
+/// them are copied. Checks clean; the state goes to `<image>.state`.
+#[test]
+#[ignore = "edits the image named by DISK_ATLAS_BTRFS_SHARE_EXTRAS"]
+fn edit_a_snapshot_image_with_extras() {
+    let path =
+        std::env::var("DISK_ATLAS_BTRFS_SHARE_EXTRAS").expect("DISK_ATLAS_BTRFS_SHARE_EXTRAS");
+    let target =
+        Arc::new(atlas_fs_core::io::file::FileTarget::open(std::path::Path::new(&path)).unwrap());
+    let v = mount_writable(target.clone()).unwrap();
+    clean(&v).unwrap_or_else(|e| panic!("as the kernel made it: {e}"));
+    // Attributes: each tree on its own file, and the same file number in both.
+    set(&v, "vol/d/f5", "user.a", b"vol").unwrap();
+    set(&v, "vol-snap/d/f5", "security.s", b"snap").unwrap();
+    set(&v, "vol-snap/d/f6", "user.shared", &vec![7u8; 3000]).unwrap();
+    set(&v, "vol/d", "user.dir", b"d").unwrap();
+    set(&v, "vol-snap/d", "user.dir", b"snap d").unwrap();
+    clean(&v).unwrap_or_else(|e| panic!("after attributes: {e}"));
+    unset(&v, "vol/d/f5", "user.a").unwrap();
+    set(&v, "vol/d/f5", "user.again", b"2").unwrap();
+    // Names: a file gets a second name in one tree, loses its first in the other.
+    link(&v, "vol-snap/d/f7", "vol-snap/d/f7-link").unwrap();
+    link(&v, "vol-snap/d/f7", "vol-snap/x7").unwrap_or(());
+    drop_name(&v, "vol/d/f7").unwrap();
+    link(&v, "vol/d/f8", "vol/d/f8b").unwrap();
+    drop_name(&v, "vol-snap/d/f8").unwrap();
+    clean(&v).unwrap_or_else(|e| panic!("after names: {e}"));
+    drop_name(&v, "vol-snap/d/f7").unwrap();
+    // Symbolic links in each tree, one removed again.
+    symlink(&v, "vol/d/sl", "f5").unwrap();
+    symlink(&v, "vol-snap/d/sl", "f5").unwrap();
+    symlink(&v, "vol-snap/d/sl2", &"s".repeat(3000)).unwrap();
+    remove(&v, "vol-snap/d/sl").unwrap();
+    // An overwritten file keeps its attributes.
+    let d = vec![9u8; 40_000];
+    w(&v)
+        .overwrite(
+            find(&v, "vol/d/f9").unwrap(),
+            &mut &d[..],
+            d.len() as u64,
+            &NewTimes::default(),
+            &mut |_| ControlFlow::Continue(()),
+        )
+        .unwrap();
+    clean(&v).unwrap_or_else(|e| panic!("after everything: {e}"));
+    w(&v).close().unwrap();
+    let again = mount_writable(target).unwrap();
+    clean(&again).unwrap_or_else(|e| panic!("after reopening: {e}"));
+    assert_eq!(
+        value(&again, "vol-snap/d/f6", "user.shared").unwrap().len(),
+        3000
+    );
+    assert_eq!(value(&again, "vol/d/f6", "user.shared"), None);
+    assert_eq!(value(&again, "vol/d/f5", "user.again").unwrap(), b"2");
+    assert_eq!(
+        value(&again, "vol-snap/d/f5", "security.s").unwrap(),
+        b"snap"
+    );
+    assert!(
+        again
+            .lookup(find(&again, "vol/d").unwrap(), "f7")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        again
+            .lookup(find(&again, "vol-snap/d").unwrap(), "f7")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        again
+            .lookup(find(&again, "vol-snap/d").unwrap(), "f7-link")
+            .unwrap()
+            .is_some()
+    );
+    std::fs::write(format!("{path}.state"), state(&again).join("\n")).unwrap();
+}
+
+/// `DISK_ATLAS_BTRFS_NOEXTREF=<image>`: a volume made with `mkfs.btrfs -O
+/// ^extref`. More names for one file in a folder than one reference item holds
+/// are refused, the volume stays as it was, and its feature flags do not change.
+#[test]
+#[ignore = "reads the image named by DISK_ATLAS_BTRFS_NOEXTREF"]
+fn a_volume_without_extended_references_refuses_the_overflow() {
+    let path = std::env::var("DISK_ATLAS_BTRFS_NOEXTREF").expect("DISK_ATLAS_BTRFS_NOEXTREF");
+    let target =
+        Arc::new(atlas_fs_core::io::file::FileTarget::open(std::path::Path::new(&path)).unwrap());
+    let v = mount_writable(target.clone()).unwrap();
+    let mut refused = None;
+    for i in 0..200 {
+        match link(&v, "f", &format!("d/{}", long_name(i))) {
+            Ok(()) => {}
+            Err(e) => {
+                refused = Some((i, e));
+                break;
+            }
+        }
+    }
+    let (at, e) = refused.expect("the item never filled");
+    assert!(at > 20, "{at} names fit");
+    assert!(matches!(e, Error::Unsupported(_)), "{e}");
+    clean(&v).unwrap();
+    assert_eq!(
+        v.link_count(find(&v, "f").unwrap()).unwrap() as usize,
+        at + 1
+    );
+    let before = v.identity();
+    w(&v).close().unwrap();
+    let again = mount(target).unwrap();
+    assert_eq!(again.identity(), before);
+    let raw = std::fs::read(&path).unwrap();
+    let flags = u64::from_le_bytes(raw[0x10_000 + 0xBC..0x10_000 + 0xC4].try_into().unwrap());
+    assert_eq!(
+        flags & (1 << 6),
+        0,
+        "the extended reference bit was set: {flags:#x}"
+    );
+}
