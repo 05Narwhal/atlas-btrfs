@@ -62,6 +62,13 @@ fn walk(volume: &btrfs::Btrfs, dir: NodeId, depth: usize, budget: &mut usize) {
             let _ = volume.lookup(dir, entry.name);
             let _ = volume.metadata(entry.node);
             let _ = volume.extents(entry.node, Stream::Data);
+            let _ = volume.link_count(entry.node);
+            if let Ok(attrs) = volume.xattrs(entry.node) {
+                for attr in attrs.iter().take(16) {
+                    let _ = volume.read_xattr(entry.node, &attr.name, 1 << 16);
+                }
+            }
+            let _ = volume.read_xattr(entry.node, "user.k", 4);
             read_some(volume, entry.node);
             if entry.is_browsable() {
                 subdirs.push(entry.node);

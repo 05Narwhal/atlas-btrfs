@@ -7,7 +7,9 @@
 //! so the seeds are the small volumes `synth` builds: a valid one, and one
 //! whose file data is zlib compressed.
 
+use super::crc::{extref_hash, name_hash};
 use super::synth::{self, Volume};
+use super::tree::{DIR_INDEX, EXTENT_DATA, INODE_EXTREF, INODE_ITEM, Key, XATTR_ITEM};
 
 /// The seed volumes, by file name. Disk Atlas writes the head of each as a
 /// `probe` seed too.
@@ -17,11 +19,64 @@ pub fn volumes() -> Vec<(&'static str, Vec<u8>)> {
     let mut zlib = Volume::new();
     zlib.data[0].1 = miniz_oxide::deflate::compress_to_vec_zlib(&[0u8; 4096], 6);
     for (key, data) in &mut zlib.fs_items {
-        if *key == super::tree::Key::new(258, super::tree::EXTENT_DATA, 0) {
+        if *key == Key::new(258, EXTENT_DATA, 0) {
             *data = synth::regular_extent(1, 4096, synth::DATA, 4096, 0, 4096);
         }
     }
-    vec![("btrfs-synth", plain), ("btrfs-synth-zlib", zlib.image())]
+    // Attributes (two names that hash alike share an item), a second name in an
+    // extended reference, and a symbolic link.
+    let mut extras = Volume::new();
+    let xattr = |name: &[u8], value: &[u8]| {
+        let mut d = vec![0u8; 17];
+        d.extend_from_slice(&1u64.to_le_bytes());
+        d.extend_from_slice(&u16::try_from(value.len()).unwrap().to_le_bytes());
+        d.extend_from_slice(&u16::try_from(name.len()).unwrap().to_le_bytes());
+        d.push(8);
+        d.extend_from_slice(name);
+        d.extend_from_slice(value);
+        d
+    };
+    let mut collide = xattr(b"user.c1371838", b"one");
+    collide.extend(xattr(b"user.c2000402", b"two"));
+    extras.fs_items.push((
+        Key::new(257, XATTR_ITEM, u64::from(name_hash(b"user.c1371838"))),
+        collide,
+    ));
+    extras.fs_items.push((
+        Key::new(257, XATTR_ITEM, u64::from(name_hash(b"user.k"))),
+        xattr(b"user.k", b"value"),
+    ));
+    let mut extref = Vec::new();
+    extref.extend_from_slice(&256u64.to_le_bytes());
+    extref.extend_from_slice(&9u64.to_le_bytes());
+    extref.extend_from_slice(&5u16.to_le_bytes());
+    extref.extend_from_slice(b"again");
+    extras.fs_items.push((
+        Key::new(
+            257,
+            INODE_EXTREF,
+            u64::from(extref_hash(256, b"again").unwrap_or(0)),
+        ),
+        extref,
+    ));
+    extras.fs_items.push((
+        Key::new(256, DIR_INDEX, 9),
+        synth::dir_item(b"again", Key::new(257, INODE_ITEM, 0), 1),
+    ));
+    extras.fs_items.push((
+        Key::new(260, INODE_ITEM, 0),
+        synth::inode_item(0o120_777, 3, 1),
+    ));
+    extras.fs_items.push((
+        Key::new(260, EXTENT_DATA, 0),
+        synth::inline_extent(0, 3, b"abc"),
+    ));
+    extras.fs_items.extend(synth::file_entry(b"link", 260, 10));
+    vec![
+        ("btrfs-synth", plain),
+        ("btrfs-synth-zlib", zlib.image()),
+        ("btrfs-synth-extras", extras.image()),
+    ]
 }
 
 #[cfg(test)]
@@ -64,5 +119,28 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
             assert!(volume.read_dir(volume.root()).is_ok(), "{name}");
         }
+    }
+
+    /// The extras seed reaches the attribute, extended reference and symbolic
+    /// link readers.
+    #[test]
+    fn the_extras_seed_holds_what_it_is_for() {
+        let (_, image) = volumes()
+            .into_iter()
+            .find(|(n, _)| *n == "btrfs-synth-extras")
+            .unwrap();
+        let v = crate::mount(Arc::new(MemSource::new(image))).unwrap();
+        let hello = v.lookup(v.root(), "hello.txt").unwrap().unwrap();
+        assert_eq!(v.xattrs(hello).unwrap().len(), 3);
+        assert_eq!(
+            v.read_xattr(hello, "user.c2000402", 100).unwrap().unwrap(),
+            b"two"
+        );
+        assert!(v.link_count(hello).unwrap() >= 1);
+        let link = v.lookup(v.root(), "link").unwrap().unwrap();
+        assert_eq!(
+            v.metadata(link).unwrap().link_target.as_deref(),
+            Some("abc")
+        );
     }
 }
