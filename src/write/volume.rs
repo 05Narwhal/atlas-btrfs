@@ -21,11 +21,11 @@ use super::commit::RawSuper;
 use super::fsck;
 use super::links;
 use super::ops::{
-    self, Fresh, I_ATIME, I_CTIME, I_MTIME, I_OTIME, Kind, S_IFMT, attach, delete_inode,
-    drop_data, folder, load_inode, make, store_inode, valid_name, writable_subvolume, write_data,
+    self, Fresh, I_ATIME, I_CTIME, I_MTIME, I_OTIME, Kind, S_IFMT, attach, delete_inode, drop_data,
+    folder, load_inode, make, store_inode, valid_name, writable_subvolume, write_data,
 };
-use super::xattr;
 use super::tx::Tx;
+use super::xattr;
 use crate::other;
 use atlas_fs_core::error::{Error, Result};
 use atlas_fs_core::fs::{
@@ -239,7 +239,16 @@ impl Writer {
     fn new_folder(&self, parent: NodeId, name: &str, with: &Fresh) -> Result<NodeId> {
         let dir = self.loc(parent)?;
         let ino = self.run(true, |tx, last| {
-            let ino = make(tx, dir.root, dir.ino, name, Kind::Folder, with, *last, now())?;
+            let ino = make(
+                tx,
+                dir.root,
+                dir.ino,
+                name,
+                Kind::Folder,
+                with,
+                *last,
+                now(),
+            )?;
             *last = ino;
             Ok(ino)
         })?;
@@ -269,7 +278,12 @@ impl FileSystemWrite for Writer {
         let view = read_view(&self.shared);
         let found = view.node_inode(node).map(|(loc, _, inode)| {
             let volume_root = loc.root == view.default_root && loc.ino == view.root_ino;
-            (loc.ino == FIRST_INO, inode.is_dir(), inode.kind(), volume_root)
+            (
+                loc.ino == FIRST_INO,
+                inode.is_dir(),
+                inode.kind(),
+                volume_root,
+            )
         });
         drop(view);
         let (refused, top, folder, kind, volume_root) = match found {
@@ -305,10 +319,7 @@ impl FileSystemWrite for Writer {
             ),
             // As on NTFS: files, and the volume's top folder (which tells the app that
             // this volume's files can have several names).
-            links: when(
-                !folder || volume_root,
-                "a folder has one name",
-            ),
+            links: when(!folder || volume_root, "a folder has one name"),
             streams: when(true, ""),
             security: no("Btrfs keeps owners and permissions instead"),
             clone: no("clones are not written yet"),
@@ -527,7 +538,9 @@ impl FileSystemWrite for Writer {
         let at = self.loc(node)?;
         let to = self.loc(new_parent)?;
         if at.root != to.root {
-            return Err(Error::unsupported("a link between subvolumes (copy instead)"));
+            return Err(Error::unsupported(
+                "a link between subvolumes (copy instead)",
+            ));
         }
         self.run(true, |tx, _| {
             links::link_in(tx, at.root, at.ino, to.ino, name, now())

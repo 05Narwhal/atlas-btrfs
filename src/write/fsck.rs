@@ -18,8 +18,8 @@ use super::super::inode::{FIRST_INO, dir_recs, xattr_recs};
 use super::super::tree::{
     DIR_INDEX, DIR_ITEM, EXTENT_DATA, INODE_EXTREF, INODE_ITEM, INODE_REF, Key, Trees, XATTR_ITEM,
 };
-use super::links::extref_entries;
 use super::check;
+use super::links::extref_entries;
 use super::ops::{
     CSUM_OBJECT, CSUM_TREE_ID, EXTENT_CSUM, InodeItem, NODATASUM, S_IFLNK, S_IFMT, inode_refs, per,
 };
@@ -123,10 +123,7 @@ fn read_subvolume(tx: &Tx, id: u64, report: &mut CheckReport) -> Result<Subvolum
                     if !v.xattrs.insert((key.objectid, rec.name.to_vec())) {
                         problem(
                             report,
-                            format!(
-                                "{id}: inode {} has an attribute twice",
-                                key.objectid
-                            ),
+                            format!("{id}: inode {} has an attribute twice", key.objectid),
                         );
                     }
                 }

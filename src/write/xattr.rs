@@ -70,7 +70,8 @@ fn valid_acl(value: &[u8]) -> bool {
     if value.get(..4) != Some(&[2, 0, 0, 0]) || body.len() % 8 != 0 {
         return false;
     }
-    body.chunks(8).all(|e| {
+    let (entries, _) = body.as_chunks::<8>();
+    entries.iter().all(|e| {
         let tag = u16::from_le_bytes([e[0], e[1]]);
         let perm = u16::from_le_bytes([e[2], e[3]]);
         matches!(tag, 0x01 | 0x02 | 0x04 | 0x08 | 0x10 | 0x20) && perm <= 7
@@ -159,7 +160,9 @@ pub(crate) fn set(
     }
     kept.extend_from_slice(&rec(generation, name.as_bytes(), value));
     if kept.len() > most.saturating_add(REC_HEAD) {
-        return Err(unsupported("attributes with alike names that do not fit one item"));
+        return Err(unsupported(
+            "attributes with alike names that do not fit one item",
+        ));
     }
     if existing.is_some() {
         tx.update(root, key, &kept)?;
@@ -177,7 +180,9 @@ pub(crate) fn remove(tx: &mut Tx, root: u64, ino: u64, name: &str, now: Timestam
     must_be_changeable(&inode)?;
     check_name(name, &inode, None)?;
     let key = key_of(ino, name.as_bytes());
-    let data = tx.get(root, key)?.ok_or(Error::NoSuchStream { node: ino })?;
+    let data = tx
+        .get(root, key)?
+        .ok_or(Error::NoSuchStream { node: ino })?;
     let mut kept = Vec::new();
     let mut found = false;
     for r in xattr_recs(&data) {

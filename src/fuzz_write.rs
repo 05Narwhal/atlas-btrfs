@@ -257,7 +257,7 @@ fn pick_node(volume: &dyn FileSystem, input: &mut Input<'_>) -> NodeId {
 
 fn step(volume: &dyn FileSystem, w: &dyn FileSystemWrite, input: &mut Input<'_>) {
     let times = NewTimes::default();
-    let op = input.byte() % 8;
+    let op = input.byte() % 13;
     let node = pick_node(volume, input);
     let name = NAMES[usize::from(input.byte()) % NAMES.len()];
     let len = (input.word() as u64) * 3;
@@ -285,7 +285,42 @@ fn step(volume: &dyn FileSystem, w: &dyn FileSystemWrite, input: &mut Input<'_>)
             }
             Ok(())
         })),
-        _ => drop(w.check_name(node, name)),
+        7 => drop(w.check_name(node, name)),
+        8 => {
+            // Attribute names: some collide in the hash, some are refused.
+            let attr = match len % 5 {
+                0 => format!("user.{name}"),
+                1 => "user.c1371838".to_owned(),
+                2 => "user.c2000402".to_owned(),
+                3 => format!("security.{name}"),
+                _ => "btrfs.compression".to_owned(),
+            };
+            let size = len % 4000;
+            drop(w.write_xattr(node, &attr, &mut data(size, 5), size, &mut nothing));
+        }
+        9 => {
+            let attr = if len.is_multiple_of(2) {
+                format!("user.{name}")
+            } else {
+                "user.c1371838".to_owned()
+            };
+            drop(w.remove_xattr(node, &attr));
+        }
+        10 => {
+            let to = pick_node(volume, input);
+            drop(w.link(node, to, name));
+        }
+        11 => drop(w.remove_name(node, name)),
+        _ => {
+            let target = "t".repeat(usize::from(input.byte()) * 17 % 4200);
+            drop(w.create_link(
+                node,
+                name,
+                &target,
+                atlas_fs_core::fs::LinkKind::Symlink { directory: false },
+                &times,
+            ));
+        }
     }
 }
 

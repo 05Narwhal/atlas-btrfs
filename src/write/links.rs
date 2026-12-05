@@ -21,8 +21,8 @@ use super::super::tree::{EXTENT_DATA, HEADER, INODE_EXTREF, INODE_REF, ITEM, Key
 use super::super::{invalid, limit, other, unsupported};
 use super::ops::{
     Fresh, Kind, MAX_ITEMS, NAME_MAX, NameRef, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, add_entry,
-    delete_inode, extent_head, find_entry, folder, inode_refs, is_empty, load_inode,
-    make, must_be_changeable, must_be_free, ref_bytes, remove_entry, reserve_for, store_inode,
+    delete_inode, extent_head, find_entry, folder, inode_refs, is_empty, load_inode, make,
+    must_be_changeable, must_be_free, ref_bytes, remove_entry, reserve_for, store_inode,
     valid_name, writable_subvolume,
 };
 use super::tx::Tx;
@@ -190,8 +190,7 @@ pub(crate) fn remove_back_ref(tx: &mut Tx, root: u64, ino: u64, at: &NameRef) ->
             };
             let mut entries = extref_entries(&data)?;
             let before = entries.len();
-            entries
-                .retain(|(p, i, n)| !(*p == at.parent && *i == at.index && *n == at.name));
+            entries.retain(|(p, i, n)| !(*p == at.parent && *i == at.index && *n == at.name));
             if entries.len() != before {
                 if entries.is_empty() {
                     return tx.delete(root, key);
@@ -242,7 +241,15 @@ pub(crate) fn link_in(
     folder(tx, root, dir)?;
     must_be_free(tx, root, dir, name)?;
     tx.txn.reserve_metadata(reserve_for(tx, 0))?;
-    add_entry(tx, root, dir, name.as_bytes(), ino, ftype_of(inode.mode()), now)?;
+    add_entry(
+        tx,
+        root,
+        dir,
+        name.as_bytes(),
+        ino,
+        ftype_of(inode.mode()),
+        now,
+    )?;
     inode.set_nlink(inode.nlink().saturating_add(1));
     inode.touch(tx.txn.generation(), now);
     store_inode(tx, root, ino, &inode)
@@ -305,7 +312,9 @@ pub(crate) fn make_link(
     now: Timestamp,
 ) -> Result<u64> {
     if target.is_empty() || target.contains(&0) {
-        return Err(unsupported("a link target that is empty or holds a zero byte"));
+        return Err(unsupported(
+            "a link target that is empty or holds a zero byte",
+        ));
     }
     if target.len() > target_cap(tx) {
         return Err(unsupported("a link target longer than this volume holds"));

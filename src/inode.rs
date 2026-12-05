@@ -272,9 +272,7 @@ impl<'a> Iterator for XattrRecs<'a> {
             }
             let name = slice(self.data, 30, name_len)?;
             let value = slice(self.data, 30_usize.saturating_add(name_len), data_len)?;
-            let total = 30_usize
-                .saturating_add(name_len)
-                .saturating_add(data_len);
+            let total = 30_usize.saturating_add(name_len).saturating_add(data_len);
             let rest = self
                 .data
                 .get(total..)
@@ -316,7 +314,10 @@ impl Inner {
             for rec in xattr_recs(data) {
                 let rec = rec?;
                 if out.len() >= super::MAX_XATTRS {
-                    return Err(super::limit("extended attributes of a file", super::MAX_XATTRS as u64));
+                    return Err(super::limit(
+                        "extended attributes of a file",
+                        super::MAX_XATTRS as u64,
+                    ));
                 }
                 out.push((rec.name.to_vec(), rec.value.len() as u64));
             }
@@ -344,7 +345,9 @@ impl Inner {
             let rec = rec?;
             if rec.name == name {
                 if rec.value.len() > max {
-                    return Err(Error::unsupported("an extended attribute value longer than the limit asked for"));
+                    return Err(Error::unsupported(
+                        "an extended attribute value longer than the limit asked for",
+                    ));
                 }
                 return Ok(Some(rec.value.to_vec()));
             }

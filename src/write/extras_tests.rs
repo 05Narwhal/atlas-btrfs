@@ -133,9 +133,9 @@ fn rename(v: &Btrfs, from: &str, to: &str) -> Result<()> {
 // ---- what a volume holds: one line per entry ---------------------------------
 
 fn fnv(bytes: &[u8]) -> u64 {
-    bytes
-        .iter()
-        .fold(0xCBF2_9CE4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01B3))
+    bytes.iter().fold(0xCBF2_9CE4_8422_2325u64, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01B3)
+    })
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -382,10 +382,31 @@ fn the_extras_read_back_and_check_clean() {
             op.name
         );
         if let Some(folder) = dump_folder() {
-            std::fs::write(folder.join(format!("done-{}.img", op.name)), target.snapshot())
+            std::fs::write(
+                folder.join(format!("done-{}.img", op.name)),
+                target.snapshot(),
+            )
+            .unwrap();
+            std::fs::write(
+                folder.join(format!("done-{}.state", op.name)),
+                held.join("\n"),
+            )
+            .unwrap();
+            // The state after each step too, for the kernel to read back.
+            for k in 1..op.steps.len() {
+                let (target, volume) = open(&start);
+                for s in &op.steps[..k] {
+                    s(&volume).unwrap();
+                }
+                w(&volume).close().unwrap();
+                let name = format!("step{k}-{}", op.name);
+                std::fs::write(folder.join(format!("{name}.img")), target.snapshot()).unwrap();
+                std::fs::write(
+                    folder.join(format!("{name}.state")),
+                    state(&volume).join("\n"),
+                )
                 .unwrap();
-            std::fs::write(folder.join(format!("done-{}.state", op.name)), held.join("\n"))
-                .unwrap();
+            }
         }
     }
 }
@@ -425,8 +446,11 @@ fn cuts(mode: CutMode, label: &str) {
         assert!(found.is_clean(), "{} ({label}): {found}", op.name);
         if let Some(folder) = dump_folder() {
             for (i, image) in kept.values().enumerate() {
-                std::fs::write(folder.join(format!("cut-{}-{label}-{i}.img", op.name)), image)
-                    .unwrap();
+                std::fs::write(
+                    folder.join(format!("cut-{}-{label}-{i}.img", op.name)),
+                    image,
+                )
+                .unwrap();
             }
         }
     }
@@ -490,7 +514,13 @@ fn attributes_are_set_replaced_listed_and_removed() {
         set(&v, "a", "user.max", &vec![1u8; most + 1]),
         Err(Error::Unsupported(_))
     ));
-    for bad in ["", "plain", "user.", "user.a\0b", &format!("user.{}", "n".repeat(251))] {
+    for bad in [
+        "",
+        "plain",
+        "user.",
+        "user.a\0b",
+        &format!("user.{}", "n".repeat(251)),
+    ] {
         assert!(
             matches!(set(&v, "a", bad, b"v"), Err(Error::InvalidName { .. })),
             "{bad:?}"
@@ -518,7 +548,9 @@ fn access_control_lists_are_kept_in_the_form_the_kernel_reads() {
     file(&v, "f", b"x").unwrap();
     folder(&v, "d").unwrap();
     // As `setfacl -m u:1000:r` leaves it (measured).
-    let acl = hex_to_bytes("0200000001000600ffffffff02000400e803000004000400ffffffff10000400ffffffff20000400ffffffff");
+    let acl = hex_to_bytes(
+        "0200000001000600ffffffff02000400e803000004000400ffffffff10000400ffffffff20000400ffffffff",
+    );
     set(&v, "f", "system.posix_acl_access", &acl).unwrap();
     set(&v, "d", "system.posix_acl_default", &acl).unwrap();
     assert_eq!(value(&v, "f", "system.posix_acl_access").unwrap(), acl);
@@ -554,8 +586,14 @@ fn a_file_with_several_names_goes_by_its_names() {
     assert!(matches!(rename(&v, "a", "z"), Err(Error::Unsupported(_))));
     // What cannot be linked.
     assert!(matches!(link(&v, "d", "dd"), Err(Error::Unsupported(_))));
-    assert!(matches!(link(&v, "a", "c"), Err(Error::AlreadyExists { .. })));
-    assert!(matches!(link(&v, "a", "bad/name"), Err(Error::NotFound { .. } | Error::Unsupported(_))));
+    assert!(matches!(
+        link(&v, "a", "c"),
+        Err(Error::AlreadyExists { .. })
+    ));
+    assert!(matches!(
+        link(&v, "a", "bad/name"),
+        Err(Error::NotFound { .. } | Error::Unsupported(_))
+    ));
     let support = w(&v).write_support(node);
     assert!(support.links.is_yes() && support.streams.is_yes() && support.overwrite.is_yes());
     assert!(w(&v).write_support(v.root()).links.is_yes());
@@ -572,7 +610,10 @@ fn a_file_with_several_names_goes_by_its_names() {
     clean(&v).unwrap();
     let free = v.info().free_bytes.unwrap();
     drop_name(&v, "d/b").unwrap();
-    assert!(v.info().free_bytes.unwrap() > free, "the data was not freed");
+    assert!(
+        v.info().free_bytes.unwrap() > free,
+        "the data was not freed"
+    );
     assert!(v.lookup(find(&v, "d").unwrap(), "b").unwrap().is_none());
     clean(&v).unwrap();
     // Removing a folder by its name, and a name that is not there.
@@ -613,12 +654,6 @@ fn names_past_what_one_reference_item_holds_go_in_extended_references() {
     w(&v).close().unwrap();
     let again = mount(target).unwrap();
     assert_eq!(state(&again), state(&v));
-    drop_name(&again_writer(&v), "e/other").unwrap_or(());
-}
-
-/// A second handle on the same state is the volume itself.
-fn again_writer(v: &Btrfs) -> &Btrfs {
-    v
 }
 
 #[test]
@@ -633,26 +668,37 @@ fn symbolic_links_are_made_read_back_and_removed() {
     let meta = v.metadata(find(&v, "s").unwrap()).unwrap();
     assert_eq!(meta.kind, NodeKind::Symlink);
     assert_eq!(meta.link_target.as_deref(), Some("a"));
-    assert_eq!(v.metadata(find(&v, "d/longest").unwrap()).unwrap().link_target.unwrap(), longest);
     assert_eq!(
-        v.metadata(find(&v, "s").unwrap()).unwrap().owner.unwrap().mode & 0o7777,
+        v.metadata(find(&v, "d/longest").unwrap())
+            .unwrap()
+            .link_target
+            .unwrap(),
+        longest
+    );
+    assert_eq!(
+        v.metadata(find(&v, "s").unwrap())
+            .unwrap()
+            .owner
+            .unwrap()
+            .mode
+            & 0o7777,
         0o777
     );
     // Refused: an empty target, a zero byte, 4096 bytes, a name taken, junctions.
     assert!(matches!(symlink(&v, "e", ""), Err(Error::Unsupported(_))));
-    assert!(matches!(symlink(&v, "e", "a\0b"), Err(Error::Unsupported(_))));
+    assert!(matches!(
+        symlink(&v, "e", "a\0b"),
+        Err(Error::Unsupported(_))
+    ));
     assert!(matches!(
         symlink(&v, "e", &"q".repeat(4096)),
         Err(Error::Unsupported(_))
     ));
-    assert!(matches!(symlink(&v, "s", "a"), Err(Error::AlreadyExists { .. })));
-    let junction = w(&v).create_link(
-        v.root(),
-        "j",
-        "a",
-        LinkKind::Junction,
-        &NewTimes::default(),
-    );
+    assert!(matches!(
+        symlink(&v, "s", "a"),
+        Err(Error::AlreadyExists { .. })
+    ));
+    let junction = w(&v).create_link(v.root(), "j", "a", LinkKind::Junction, &NewTimes::default());
     assert!(matches!(junction, Err(Error::Unsupported(_))));
     // Attributes: user.* is for files and folders only.
     let node = find(&v, "s").unwrap();
@@ -660,7 +706,13 @@ fn symbolic_links_are_made_read_back_and_removed() {
     set(&v, "s", "security.x", b"1").unwrap();
     assert!(w(&v).write_support(node).streams.is_yes());
     assert!(!w(&v).write_support(node).overwrite.is_yes());
-    assert!(w(&v).overwrite(node, &mut &b"x"[..], 1, &NewTimes::default(), &mut |_| ControlFlow::Continue(())).is_err());
+    assert!(
+        w(&v)
+            .overwrite(node, &mut &b"x"[..], 1, &NewTimes::default(), &mut |_| {
+                ControlFlow::Continue(())
+            })
+            .is_err()
+    );
     clean(&v).unwrap();
     remove(&v, "d/longest").unwrap();
     rename(&v, "s", "d/moved").unwrap();
@@ -669,4 +721,100 @@ fn symbolic_links_are_made_read_back_and_removed() {
     clean(&v).unwrap();
     w(&v).close().unwrap();
     assert_eq!(state(&mount(target).unwrap()), state(&v));
+}
+
+/// `DISK_ATLAS_BTRFS_LINKS=<image>`: a kernel-made volume (`links.sh`) with a file
+/// of 102 names (many in `INODE_EXTREF` items), another of three, colliding
+/// attribute names, an ACL, a large value and four symbolic links. The engine
+/// removes, adds and replaces among them; the volume must check clean, and
+/// what it holds goes to `<image>.state` for `extras-verify.py`.
+#[test]
+#[ignore = "edits the image named by DISK_ATLAS_BTRFS_LINKS"]
+fn edit_a_links_image() {
+    let path = std::env::var("DISK_ATLAS_BTRFS_LINKS").expect("DISK_ATLAS_BTRFS_LINKS");
+    let target =
+        Arc::new(atlas_fs_core::io::file::FileTarget::open(std::path::Path::new(&path)).unwrap());
+    let v = mount_writable(target.clone()).unwrap();
+    let many = find(&v, "h/many").unwrap();
+    assert_eq!(v.link_count(many).unwrap(), 102);
+    assert_eq!(v.link_count(find(&v, "h/a").unwrap()).unwrap(), 3);
+    assert_eq!(value(&v, "x", "user.none"), None);
+    assert_eq!(value(&v, "x/f", "user.k").unwrap(), b"one");
+    assert_eq!(value(&v, "x/f", "user.c2000402").unwrap(), b"second");
+    assert_eq!(value(&v, "x/f", "user.big").unwrap().len(), 3000);
+    assert!(value(&v, "x/f", "system.posix_acl_access").is_some());
+    assert_eq!(
+        v.metadata(find(&v, "x/sl_long").unwrap())
+            .unwrap()
+            .link_target
+            .unwrap()
+            .len(),
+        3000
+    );
+    clean(&v).unwrap_or_else(|e| panic!("as the kernel made it: {e}"));
+    let long = |i: usize| format!("N{i:03}{}", "x".repeat(245));
+    // Symbolic links the kernel made.
+    remove(&v, "x/sl_short").unwrap();
+    remove(&v, "x/sl_long").unwrap();
+    symlink(&v, "x/sl_new", "f").unwrap();
+    // Attributes the kernel made.
+    unset(&v, "x/f", "user.k").unwrap();
+    set(&v, "x/f", "user.c1371838", b"changed").unwrap();
+    unset(&v, "x/f", "user.c2000402").unwrap();
+    set(&v, "x/f", "user.big", b"small now").unwrap();
+    set(&v, "x/dir", "user.d", b"dirvalue replaced").unwrap();
+    set(&v, "x/g", "user.new", b"n").unwrap();
+    clean(&v).unwrap_or_else(|e| panic!("after symlinks and attributes: {e}"));
+    // A file with several names is handled by name.
+    assert!(matches!(remove(&v, "h/a"), Err(Error::Unsupported(_))));
+    assert!(matches!(
+        rename(&v, "h/many", "h/z"),
+        Err(Error::Unsupported(_))
+    ));
+    drop_name(&v, "h/a2").unwrap();
+    link(&v, "h/a", "x/a4").unwrap();
+    for i in [0, 1, 59, 60, 61, 99, 40, 41] {
+        drop_name(&v, &format!("h/{}", long(i))).unwrap();
+    }
+    drop_name(&v, "h2/many-other").unwrap();
+    for i in 0..4 {
+        link(&v, "h/many", &format!("x/m{i}")).unwrap();
+    }
+    link(&v, "h/many", "h2/m-long").unwrap();
+    assert_eq!(v.link_count(many).unwrap(), 102 - 9 + 5);
+    clean(&v).unwrap_or_else(|e| panic!("after names: {e}"));
+    if std::env::var_os("DISK_ATLAS_BTRFS_LINKS_HALF").is_some() {
+        w(&v).close().unwrap();
+        std::fs::write(
+            format!("{path}.state"),
+            state(&v).join(
+                "
+",
+            ),
+        )
+        .unwrap();
+        return;
+    }
+    for i in 0..100 {
+        if ![0, 1, 59, 60, 61, 99, 40, 41].contains(&i) {
+            drop_name(&v, &format!("h/{}", long(i))).unwrap();
+        }
+    }
+    assert_eq!(v.link_count(many).unwrap(), 6);
+    drop_name(&v, "h/many").unwrap();
+    for n in ["x/m0", "x/m1", "x/m2", "x/m3"] {
+        drop_name(&v, n).unwrap();
+    }
+    // One name is left: now the plain remove works.
+    assert_eq!(v.link_count(many).unwrap(), 1);
+    remove(&v, "h2/m-long").unwrap();
+    remove(&v, "h/solo").unwrap();
+    drop_name(&v, "h/a").unwrap();
+    drop_name(&v, "h2/a3").unwrap();
+    clean(&v).unwrap_or_else(|e| panic!("after the last names: {e}"));
+    w(&v).close().unwrap();
+    let again = mount_writable(target).unwrap();
+    clean(&again).unwrap_or_else(|e| panic!("after reopening: {e}"));
+    assert_eq!(state(&again), state(&v));
+    std::fs::write(format!("{path}.state"), state(&again).join("\n")).unwrap();
 }
