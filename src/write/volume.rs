@@ -19,16 +19,18 @@ use super::super::tree::{Key, ROOT_ITEM, Trees};
 use super::super::{Loc, Shared, open_trees, read_view, unsupported};
 use super::commit::RawSuper;
 use super::fsck;
+use super::links;
 use super::ops::{
-    self, Fresh, I_ATIME, I_CTIME, I_MTIME, I_OTIME, S_IFMT, attach, delete_inode, drop_data,
-    folder, load_inode, make, store_inode, valid_name, writable_subvolume, write_data,
+    self, Fresh, I_ATIME, I_CTIME, I_MTIME, I_OTIME, Kind, S_IFMT, attach, delete_inode,
+    drop_data, folder, load_inode, make, store_inode, valid_name, writable_subvolume, write_data,
 };
+use super::xattr;
 use super::tx::Tx;
 use crate::other;
 use atlas_fs_core::error::{Error, Result};
 use atlas_fs_core::fs::{
-    Allowed, CheckReport, FileSystemWrite, NewFile, NewTimes, NodeId, Owner, SetTimes, Timestamp,
-    WriteSupport,
+    Allowed, CheckReport, FileSystemWrite, LinkKind, NewFile, NewTimes, NodeId, NodeKind, Owner,
+    SetTimes, Timestamp, WriteSupport,
 };
 use atlas_fs_core::io::block::BlockTarget;
 
@@ -221,7 +223,7 @@ impl Writer {
     ) -> Result<NodeId> {
         let dir = self.loc(parent)?;
         let ino = self.run(true, |tx, last| {
-            let ino = make(tx, dir.root, dir.ino, name, false, with, *last, now())?;
+            let ino = make(tx, dir.root, dir.ino, name, Kind::File, with, *last, now())?;
             *last = ino;
             let flags = load_inode(tx, dir.root, ino)?.flags();
             let written = write_data(tx, &*self.target, flags, data, len, progress)?;
@@ -237,7 +239,7 @@ impl Writer {
     fn new_folder(&self, parent: NodeId, name: &str, with: &Fresh) -> Result<NodeId> {
         let dir = self.loc(parent)?;
         let ino = self.run(true, |tx, last| {
-            let ino = make(tx, dir.root, dir.ino, name, true, with, *last, now())?;
+            let ino = make(tx, dir.root, dir.ino, name, Kind::Folder, with, *last, now())?;
             *last = ino;
             Ok(ino)
         })?;
@@ -264,17 +266,28 @@ impl Writer {
 impl FileSystemWrite for Writer {
     fn write_support(&self, node: NodeId) -> WriteSupport {
         let broken = self.state().broken;
-        let found = read_view(&self.shared)
-            .node_inode(node)
-            .map(|(loc, _, inode)| (loc.ino == FIRST_INO, inode.is_dir()));
-        let (refused, top, folder) = match found {
+        let view = read_view(&self.shared);
+        let found = view.node_inode(node).map(|(loc, _, inode)| {
+            let volume_root = loc.root == view.default_root && loc.ino == view.root_ino;
+            (loc.ino == FIRST_INO, inode.is_dir(), inode.kind(), volume_root)
+        });
+        drop(view);
+        let (refused, top, folder, kind, volume_root) = match found {
             _ if broken => (
                 Some("a write to the device failed: open the volume again"),
                 false,
                 false,
+                NodeKind::Other,
+                false,
             ),
-            Ok((top, folder)) => (None, top, folder),
-            Err(_) => (Some("this item cannot be read"), false, false),
+            Ok((top, folder, kind, root)) => (None, top, folder, kind, root),
+            Err(_) => (
+                Some("this item cannot be read"),
+                false,
+                false,
+                NodeKind::Other,
+                false,
+            ),
         };
         let when = |ok: bool, why: &'static str| match refused {
             Some(r) => Allowed::No(r.into()),
@@ -286,9 +299,17 @@ impl FileSystemWrite for Writer {
             create: when(folder, "not a folder"),
             rename: when(!top, "a volume or subvolume is renamed on Linux"),
             remove: when(!top, "a volume or subvolume is removed on Linux"),
-            overwrite: when(!folder, "a folder has no data"),
-            links: no("links are not written yet"),
-            streams: no("extended attributes are not written yet"),
+            overwrite: when(
+                kind == NodeKind::File,
+                "only the data of a file is replaced",
+            ),
+            // As on NTFS: files, and the volume's top folder (which tells the app that
+            // this volume's files can have several names).
+            links: when(
+                !folder || volume_root,
+                "a folder has one name",
+            ),
+            streams: when(true, ""),
             security: no("Btrfs keeps owners and permissions instead"),
             clone: no("clones are not written yet"),
             unix: when(true, ""),
@@ -469,6 +490,88 @@ impl FileSystemWrite for Writer {
             }
         };
         done.and(committed)
+    }
+
+    fn write_xattr(
+        &self,
+        node: NodeId,
+        name: &str,
+        data: &mut dyn Read,
+        len: u64,
+        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Result<()> {
+        let at = self.loc(node)?;
+        let most = xattr::cap(read_view(&self.shared).trees.superblock().node_size);
+        let size = usize::try_from(len)
+            .ok()
+            .filter(|n| n.saturating_add(name.len()) <= most)
+            .ok_or_else(|| Error::unsupported("an attribute larger than this volume takes"))?;
+        let mut value = vec![0u8; size];
+        ops::read_exactly(data, &mut value)?;
+        if progress(len).is_break() {
+            return Err(Error::Cancelled);
+        }
+        self.run(true, |tx, _| {
+            xattr::set(tx, at.root, at.ino, name, &value, now())
+        })
+    }
+
+    fn remove_xattr(&self, node: NodeId, name: &str) -> Result<()> {
+        let at = self.loc(node)?;
+        self.run(false, |tx, _| {
+            xattr::remove(tx, at.root, at.ino, name, now())
+        })
+    }
+
+    fn link(&self, node: NodeId, new_parent: NodeId, name: &str) -> Result<()> {
+        let at = self.loc(node)?;
+        let to = self.loc(new_parent)?;
+        if at.root != to.root {
+            return Err(Error::unsupported("a link between subvolumes (copy instead)"));
+        }
+        self.run(true, |tx, _| {
+            links::link_in(tx, at.root, at.ino, to.ino, name, now())
+        })
+    }
+
+    fn remove_name(&self, parent: NodeId, name: &str) -> Result<()> {
+        let dir = self.loc(parent)?;
+        self.run(false, |tx, _| {
+            links::unlink_name(tx, dir.root, dir.ino, name, now())
+        })
+    }
+
+    fn create_link(
+        &self,
+        parent: NodeId,
+        name: &str,
+        target: &str,
+        kind: LinkKind,
+        times: &NewTimes,
+    ) -> Result<NodeId> {
+        if !matches!(kind, LinkKind::Symlink { .. }) {
+            return Err(Error::unsupported("junctions"));
+        }
+        let dir = self.loc(parent)?;
+        let with = from_times(times);
+        let ino = self.run(true, |tx, last| {
+            let ino = links::make_link(
+                tx,
+                dir.root,
+                dir.ino,
+                name,
+                target.as_bytes(),
+                &with,
+                *last,
+                now(),
+            )?;
+            *last = ino;
+            Ok(ino)
+        })?;
+        self.node(Loc {
+            root: dir.root,
+            ino,
+        })
     }
 
     fn set_times(&self, node: NodeId, times: &SetTimes) -> Result<()> {

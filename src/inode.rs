@@ -7,7 +7,7 @@
 use super::bytes::{le16, le32, le64, slice, u8_at};
 use super::crc::name_hash;
 use super::sb::TreeRoot;
-use super::tree::{DIR_ITEM, INODE_ITEM, INODE_REF, Key, ROOT_ITEM};
+use super::tree::{DIR_ITEM, INODE_ITEM, INODE_REF, Key, ROOT_ITEM, XATTR_ITEM};
 use super::{Inner, other, out_of_range};
 use atlas_fs_core::error::{Error, Result};
 use atlas_fs_core::fs::{NodeKind, Timestamp};
@@ -228,5 +228,127 @@ impl Inner {
         };
         let key = cursor.key()?;
         Ok((key.objectid == ino && key.ty == INODE_REF).then_some(key.offset))
+    }
+}
+
+/// One entry of an `XATTR_ITEM`: the directory item layout, with the value
+/// after the name.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct XattrRec<'a> {
+    pub transid: u64,
+    pub name: &'a [u8],
+    pub value: &'a [u8],
+}
+
+/// The entries of one `XATTR_ITEM`. A name hash that collides puts several
+/// entries in one item.
+pub(super) struct XattrRecs<'a> {
+    data: &'a [u8],
+}
+
+pub(super) fn xattr_recs(data: &[u8]) -> XattrRecs<'_> {
+    XattrRecs { data }
+}
+
+/// The type byte of an extended attribute in a directory item layout.
+pub(super) const FT_XATTR: u8 = 8;
+
+impl<'a> Iterator for XattrRecs<'a> {
+    type Item = Result<XattrRec<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.data.is_empty() {
+            return None;
+        }
+        let parsed = (|| {
+            let transid = le64(self.data, 17)?;
+            let data_len = usize::from(le16(self.data, 25)?);
+            let name_len = usize::from(le16(self.data, 27)?);
+            if u8_at(self.data, 29)? != FT_XATTR {
+                return Err(other("an extended attribute has the wrong type byte"));
+            }
+            if name_len == 0 || name_len > 255 {
+                return Err(other("an extended attribute's name length is not valid"));
+            }
+            let name = slice(self.data, 30, name_len)?;
+            let value = slice(self.data, 30_usize.saturating_add(name_len), data_len)?;
+            let total = 30_usize
+                .saturating_add(name_len)
+                .saturating_add(data_len);
+            let rest = self
+                .data
+                .get(total..)
+                .ok_or_else(|| other("an extended attribute is cut short"))?;
+            Ok((
+                XattrRec {
+                    transid,
+                    name,
+                    value,
+                },
+                rest,
+            ))
+        })();
+        match parsed {
+            Ok((rec, rest)) => {
+                self.data = rest;
+                Some(Ok(rec))
+            }
+            Err(e) => {
+                self.data = &[];
+                Some(Err(e))
+            }
+        }
+    }
+}
+
+impl Inner {
+    /// Names and value sizes of the attributes of `ino` in the tree `root`.
+    pub(super) fn xattr_list(&self, root: TreeRoot, ino: u64) -> Result<Vec<(Vec<u8>, u64)>> {
+        let mut out = Vec::new();
+        let Some(mut cursor) = self.trees.seek_ge(root, Key::new(ino, XATTR_ITEM, 0))? else {
+            return Ok(out);
+        };
+        loop {
+            let (key, data) = cursor.item()?;
+            if key.objectid != ino || key.ty != XATTR_ITEM {
+                break;
+            }
+            for rec in xattr_recs(data) {
+                let rec = rec?;
+                if out.len() >= super::MAX_XATTRS {
+                    return Err(super::limit("extended attributes of a file", super::MAX_XATTRS as u64));
+                }
+                out.push((rec.name.to_vec(), rec.value.len() as u64));
+            }
+            if !cursor.next()? {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// The value of the attribute `name` of `ino`, `None` when there is none.
+    /// Fails when the value is longer than `max`.
+    pub(super) fn xattr_value(
+        &self,
+        root: TreeRoot,
+        ino: u64,
+        name: &[u8],
+        max: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        let key = Key::new(ino, XATTR_ITEM, u64::from(name_hash(name)));
+        let Some(cursor) = self.trees.find(root, key)? else {
+            return Ok(None);
+        };
+        for rec in xattr_recs(cursor.item()?.1) {
+            let rec = rec?;
+            if rec.name == name {
+                if rec.value.len() > max {
+                    return Err(Error::unsupported("an extended attribute value longer than the limit asked for"));
+                }
+                return Ok(Some(rec.value.to_vec()));
+            }
+        }
+        Ok(None)
     }
 }

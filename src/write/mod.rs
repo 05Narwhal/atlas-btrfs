@@ -8,10 +8,14 @@
 pub(crate) mod check;
 mod commit;
 #[cfg(test)]
+mod extras_tests;
+#[cfg(test)]
 mod fs_tests;
+mod links;
 mod ops;
 mod share;
 mod tx;
+mod xattr;
 mod volume;
 pub(crate) use volume::Writer;
 pub(crate) mod dataref;

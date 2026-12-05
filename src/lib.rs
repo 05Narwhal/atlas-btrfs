@@ -81,7 +81,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 use atlas_fs_core::error::{CorruptKind, Corruption, Error, Location, Result};
 use atlas_fs_core::fs::{
     DirBatch, DirEntry, DirProgress, DirStream, EntryFlags, Extent, FileSystem, FileSystemWrite,
-    Metadata, NodeId, NodeKind, Owner, Stream, VolumeIdentity, VolumeInfo,
+    Metadata, NodeId, NodeKind, Owner, Stream, VolumeIdentity, VolumeInfo, XattrInfo,
 };
 use atlas_fs_core::io::block::{BlockSource, BlockTarget, MemSource, check_range};
 
@@ -126,6 +126,8 @@ const STRUCTURE: &str = "Btrfs structure";
 const FS_TREE: u64 = 5;
 /// Subvolume roots remembered.
 const MAX_SUBVOLS: usize = 4096;
+/// The most extended attributes of one file the reader lists.
+const MAX_XATTRS: usize = 1 << 16;
 /// Symbolic links remembered with the folder they were found in.
 const MAX_PARENTS: usize = 65_536;
 /// Path components, and links followed, when a link's target is resolved.
@@ -894,6 +896,25 @@ impl FileSystem for Btrfs {
             })),
             _ => Err(Error::NoSuchStream { node: node.0 }),
         }
+    }
+
+    fn xattrs(&self, node: NodeId) -> Result<Vec<XattrInfo>> {
+        let view = self.view();
+        let (loc, root, _) = view.node_inode(node)?;
+        Ok(view
+            .xattr_list(root, loc.ino)?
+            .into_iter()
+            .map(|(name, size)| XattrInfo {
+                name: lossy(&name),
+                size,
+            })
+            .collect())
+    }
+
+    fn read_xattr(&self, node: NodeId, name: &str, max: usize) -> Result<Option<Vec<u8>>> {
+        let view = self.view();
+        let (loc, root, _) = view.node_inode(node)?;
+        view.xattr_value(root, loc.ino, name.as_bytes(), max)
     }
 
     fn identity(&self) -> Option<VolumeIdentity> {

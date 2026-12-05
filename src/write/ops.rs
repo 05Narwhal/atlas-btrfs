@@ -19,8 +19,9 @@ use std::ops::ControlFlow;
 use super::super::bytes::{le16, le32, le64, slice, u8_at};
 use super::super::crc::name_hash;
 use super::super::inode::{FIRST_INO, dir_recs};
-use super::super::tree::{DIR_INDEX, DIR_ITEM, EXTENT_DATA, INODE_ITEM, INODE_REF, Key, ROOT_ITEM};
-use super::super::{invalid, limit, other, unsupported};
+use super::super::tree::{DIR_INDEX, DIR_ITEM, EXTENT_DATA, INODE_ITEM, Key, ROOT_ITEM};
+use super::links;
+use super::super::{invalid, limit, other};
 use super::dataref::{DataRef, add_data_ref, drop_data_ref};
 use super::node::key_bytes;
 use super::roots::{FS_TREE_ID, ROOT_TREE_ID};
@@ -33,7 +34,6 @@ pub(crate) const CSUM_TREE_ID: u64 = 7;
 /// The object id of checksum items.
 pub(crate) const CSUM_OBJECT: u64 = 0_u64.wrapping_sub(10);
 pub(crate) const EXTENT_CSUM: u8 = 128;
-pub(crate) const INODE_EXTREF: u8 = 13;
 /// The highest object id an inode may have; the ids above are the trees' own.
 const LAST_FREE_OBJECTID: u64 = 0_u64.wrapping_sub(256);
 
@@ -53,6 +53,7 @@ const S_ISGID: u32 = 0o2000;
 
 pub(crate) const FT_FILE: u8 = 1;
 pub(crate) const FT_DIR: u8 = 2;
+pub(crate) const S_IFLNK: u32 = 0o120_000;
 
 pub(crate) const NAME_MAX: usize = 255;
 /// The largest file kept in its extent item (the mount default).
@@ -62,7 +63,7 @@ const MAX_EXTENT: u64 = 32 << 20;
 /// Bytes moved from the source to the volume at a time.
 const IO_CHUNK: u64 = 4 << 20;
 /// The most extents, names or items of one operation.
-const MAX_ITEMS: usize = 1 << 22;
+pub(crate) const MAX_ITEMS: usize = 1 << 22;
 /// Bytes of a file extent item that points at an extent.
 pub(crate) const REGULAR_LEN: usize = 53;
 /// Metadata kept free before anything is made.
@@ -151,6 +152,9 @@ impl InodeItem {
     pub fn set_nbytes(&mut self, v: u64) {
         self.put(I_NBYTES, &v.to_le_bytes());
     }
+    pub fn set_nlink(&mut self, v: u32) {
+        self.put(I_NLINK, &v.to_le_bytes());
+    }
     pub fn set_owner(&mut self, uid: u32, gid: u32) {
         self.put(I_UID, &uid.to_le_bytes());
         self.put(I_GID, &gid.to_le_bytes());
@@ -176,7 +180,7 @@ impl InodeItem {
     }
 }
 
-fn inode_key(ino: u64) -> Key {
+pub(crate) fn inode_key(ino: u64) -> Key {
     Key::new(ino, INODE_ITEM, 0)
 }
 
@@ -285,7 +289,7 @@ pub(crate) fn inode_refs(data: &[u8]) -> Result<Vec<(u64, Vec<u8>)>> {
     Ok(out)
 }
 
-fn ref_bytes(refs: &[(u64, Vec<u8>)]) -> Vec<u8> {
+pub(crate) fn ref_bytes(refs: &[(u64, Vec<u8>)]) -> Vec<u8> {
     let mut out = Vec::new();
     for (index, name) in refs {
         out.extend_from_slice(&index.to_le_bytes());
@@ -295,27 +299,10 @@ fn ref_bytes(refs: &[(u64, Vec<u8>)]) -> Vec<u8> {
     out
 }
 
-/// Every name of `ino`.
+/// Every name of `ino`: the entries of its `INODE_REF` items (one per folder)
+/// and of its `INODE_EXTREF` items (the names that did not fit).
 pub(crate) fn names_of(tx: &Tx, root: u64, ino: u64) -> Result<Vec<NameRef>> {
-    let mut out = Vec::new();
-    for (key, data) in tx.items(root, Key::new(ino, INODE_REF, 0), |k| {
-        k.objectid == ino && (k.ty == INODE_REF || k.ty == INODE_EXTREF)
-    })? {
-        if key.ty == INODE_EXTREF {
-            return Err(unsupported("files with very many hard links"));
-        }
-        for (index, name) in inode_refs(&data)? {
-            if out.len() >= MAX_ITEMS {
-                return Err(limit("names of a file", MAX_ITEMS as u64));
-            }
-            out.push(NameRef {
-                parent: key.offset,
-                index,
-                name,
-            });
-        }
-    }
-    Ok(out)
+    links::names_of(tx, root, ino)
 }
 
 /// The one name of a file or folder that may be moved or removed through its
@@ -330,7 +317,7 @@ pub(crate) fn sole_name(tx: &Tx, root: u64, ino: u64) -> Result<NameRef> {
     match (names.pop(), names.is_empty()) {
         (Some(one), true) => Ok(one),
         (Some(_), false) => Err(Error::unsupported(
-            "renaming or removing a file with several hard links",
+            "this item has several names: remove or move it by one of its names",
         )),
         (None, _) => Err(Error::NotFound { node: ino }),
     }
@@ -404,15 +391,7 @@ pub(crate) fn add_entry(
         None => tx.insert(root, hashed, &rec)?,
     }
     tx.insert(root, Key::new(dir, DIR_INDEX, index), &rec)?;
-    let back = Key::new(ino, INODE_REF, dir);
-    let new = ref_bytes(&[(index, name.to_vec())]);
-    match tx.get(root, back)? {
-        Some(mut data) => {
-            data.extend_from_slice(&new);
-            tx.update(root, back, &data)?;
-        }
-        None => tx.insert(root, back, &new)?,
-    }
+    links::add_back_ref(tx, root, ino, dir, index, name)?;
     change_folder(tx, root, dir, name_weight(name), now)
 }
 
@@ -450,17 +429,7 @@ pub(crate) fn remove_entry(
         tx.update(root, hashed, &kept)?;
     }
     tx.delete(root, Key::new(at.parent, DIR_INDEX, at.index))?;
-    let back = Key::new(ino, INODE_REF, at.parent);
-    let data = tx
-        .get(root, back)?
-        .ok_or_else(|| other("a name has no inode reference"))?;
-    let mut refs = inode_refs(&data)?;
-    refs.retain(|(index, name)| !(*index == at.index && *name == at.name));
-    if refs.is_empty() {
-        tx.delete(root, back)?;
-    } else {
-        tx.update(root, back, &ref_bytes(&refs))?;
-    }
+    links::remove_back_ref(tx, root, ino, at)?;
     change_folder(
         tx,
         root,
@@ -518,6 +487,14 @@ pub(crate) fn must_be_changeable(inode: &InodeItem) -> Result<()> {
 
 // ---- making --------------------------------------------------------------
 
+/// What kind of item is made.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    File,
+    Folder,
+    Link,
+}
+
 /// What a new item is made with.
 pub(crate) struct Fresh {
     pub mode: Option<u32>,
@@ -526,7 +503,7 @@ pub(crate) struct Fresh {
     pub modified: Option<Timestamp>,
 }
 
-/// Makes an empty file or folder called `name` in `dir`. Its owner, when not
+/// Makes an empty file, folder or symbolic link called `name` in `dir`. Its owner, when not
 /// given, is the folder's.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn make(
@@ -534,7 +511,7 @@ pub(crate) fn make(
     root: u64,
     dir: u64,
     name: &str,
-    folder_wanted: bool,
+    kind: Kind,
     with: &Fresh,
     last_ino: u64,
     now: Timestamp,
@@ -546,12 +523,14 @@ pub(crate) fn make(
     tx.txn.reserve_metadata(reserve_for(tx, 0))?;
     let ino = next_ino(tx, root, last_ino)?;
     let generation = tx.txn.generation();
-    let (kind, default_mode) = if folder_wanted {
-        (S_IFDIR, 0o755)
-    } else {
-        (S_IFREG, 0o644)
+    let folder_wanted = kind == Kind::Folder;
+    let (type_bits, mode_bits) = match kind {
+        Kind::Folder => (S_IFDIR, with.mode.unwrap_or(0o755)),
+        Kind::File => (S_IFREG, with.mode.unwrap_or(0o644)),
+        // A symbolic link's permissions are always all of them.
+        Kind::Link => (S_IFLNK, 0o777),
     };
-    let mut mode = kind | (with.mode.unwrap_or(default_mode) & 0o7777);
+    let mut mode = type_bits | (mode_bits & 0o7777);
     let (uid, mut gid) = with.owner.unwrap_or((parent.uid(), parent.gid()));
     if parent.mode() & S_ISGID != 0 {
         gid = parent.gid();
@@ -560,7 +539,7 @@ pub(crate) fn make(
         }
     }
     let mut flags = parent.flags() & (NODATASUM | NODATACOW | NOCOMPRESS);
-    if !folder_wanted && flags & NODATACOW != 0 {
+    if kind == Kind::File && flags & NODATACOW != 0 {
         flags |= NODATASUM;
     }
     let mut inode = InodeItem::new();
@@ -576,12 +555,16 @@ pub(crate) fn make(
     inode.set_time(I_MTIME, modified);
     inode.set_time(I_OTIME, with.created.unwrap_or(now));
     tx.insert(root, inode_key(ino), inode.bytes())?;
-    let ftype = if folder_wanted { FT_DIR } else { FT_FILE };
+    let ftype = match kind {
+        Kind::Folder => FT_DIR,
+        Kind::File => FT_FILE,
+        Kind::Link => links::FT_SYMLINK,
+    };
     add_entry(tx, root, dir, name.as_bytes(), ino, ftype, now)?;
     Ok(ino)
 }
 
-fn reserve_for(tx: &Tx, data: u64) -> u64 {
+pub(crate) fn reserve_for(tx: &Tx, data: u64) -> u64 {
     let device = tx.txn.trees().superblock().total_bytes;
     // Two checksum bytes per kilobyte covers the largest checksum kind.
     METADATA_RESERVE.min(device / 64).saturating_add(data / 64)
@@ -605,7 +588,7 @@ fn round_up(v: u64, unit: u64) -> Result<u64> {
         .ok_or_else(|| other("a length overflows"))
 }
 
-fn read_exactly(data: &mut dyn Read, buf: &mut [u8]) -> Result<()> {
+pub(crate) fn read_exactly(data: &mut dyn Read, buf: &mut [u8]) -> Result<()> {
     data.read_exact(buf).map_err(|e| {
         Error::io(
             atlas_fs_core::error::IoContext::Read {
@@ -617,7 +600,7 @@ fn read_exactly(data: &mut dyn Read, buf: &mut [u8]) -> Result<()> {
     })
 }
 
-fn extent_head(generation: u64, ram: u64, kind: u8) -> Vec<u8> {
+pub(crate) fn extent_head(generation: u64, ram: u64, kind: u8) -> Vec<u8> {
     let mut out = Vec::with_capacity(REGULAR_LEN);
     out.extend_from_slice(&generation.to_le_bytes());
     out.extend_from_slice(&ram.to_le_bytes());

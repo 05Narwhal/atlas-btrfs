@@ -41,6 +41,13 @@ pub(super) fn crc32c(bytes: &[u8]) -> u32 {
     !update(!0, bytes)
 }
 
+/// The hash an `INODE_EXTREF` key holds for a name in the folder `parent`: the
+/// same raw CRC32C, seeded with the folder's inode number (measured on kernel
+/// volumes; known only while the number fits 32 bits).
+pub(super) fn extref_hash(parent: u64, name: &[u8]) -> Option<u32> {
+    u32::try_from(parent).ok().map(|seed| update(seed, name))
+}
+
 /// The hash a `DIR_ITEM` key holds for a name: raw CRC32C seeded with `!1`.
 pub(super) fn name_hash(name: &[u8]) -> u32 {
     update(!1, name)

@@ -13,10 +13,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::super::bytes::{le64, u8_at};
-use super::super::inode::{FIRST_INO, dir_recs};
-use super::super::tree::{DIR_INDEX, DIR_ITEM, EXTENT_DATA, INODE_ITEM, INODE_REF, Key, Trees};
+use super::super::crc::{extref_hash, name_hash};
+use super::super::inode::{FIRST_INO, dir_recs, xattr_recs};
+use super::super::tree::{
+    DIR_INDEX, DIR_ITEM, EXTENT_DATA, INODE_EXTREF, INODE_ITEM, INODE_REF, Key, Trees, XATTR_ITEM,
+};
+use super::links::extref_entries;
 use super::check;
-use super::ops::{CSUM_OBJECT, CSUM_TREE_ID, EXTENT_CSUM, InodeItem, NODATASUM, inode_refs, per};
+use super::ops::{
+    CSUM_OBJECT, CSUM_TREE_ID, EXTENT_CSUM, InodeItem, NODATASUM, S_IFLNK, S_IFMT, inode_refs, per,
+};
 use super::roots::{EXTENT_TREE_ID, FS_TREE_ID};
 use super::space::{EXTENT_ITEM, FLAG_DATA};
 use super::tx::Tx;
@@ -47,6 +53,8 @@ struct Subvolume {
     back: BTreeMap<Name, u64>,
     extents: Vec<(Key, Vec<u8>)>,
     orphans: BTreeSet<u64>,
+    /// (inode, name) of every extended attribute.
+    xattrs: BTreeSet<(u64, Vec<u8>)>,
 }
 
 fn read_subvolume(tx: &Tx, id: u64, report: &mut CheckReport) -> Result<Subvolume> {
@@ -82,6 +90,45 @@ fn read_subvolume(tx: &Tx, id: u64, report: &mut CheckReport) -> Result<Subvolum
             INODE_REF if key.objectid != key.offset => {
                 for (index, name) in inode_refs(data)? {
                     v.back.insert((key.offset, index, name), key.objectid);
+                }
+            }
+            INODE_EXTREF => {
+                for (parent, index, name) in extref_entries(data)? {
+                    if let Some(hash) = extref_hash(parent, &name)
+                        && u64::from(hash) != key.offset
+                    {
+                        problem(
+                            report,
+                            format!(
+                                "{id}: inode {} has a name whose extended reference is under the wrong hash",
+                                key.objectid
+                            ),
+                        );
+                    }
+                    v.back.insert((parent, index, name), key.objectid);
+                }
+            }
+            XATTR_ITEM => {
+                for rec in xattr_recs(data) {
+                    let rec = rec?;
+                    if u64::from(name_hash(rec.name)) != key.offset {
+                        problem(
+                            report,
+                            format!(
+                                "{id}: an attribute of inode {} is under the wrong hash",
+                                key.objectid
+                            ),
+                        );
+                    }
+                    if !v.xattrs.insert((key.objectid, rec.name.to_vec())) {
+                        problem(
+                            report,
+                            format!(
+                                "{id}: inode {} has an attribute twice",
+                                key.objectid
+                            ),
+                        );
+                    }
                 }
             }
             EXTENT_DATA => v.extents.push((key, data.to_vec())),
@@ -152,6 +199,14 @@ fn names(id: u64, v: &Subvolume, report: &mut CheckReport) {
             ),
         );
     }
+    for (ino, _) in &v.xattrs {
+        if !v.inodes.contains_key(ino) {
+            problem(
+                report,
+                format!("{id}: an attribute of inode {ino}, which is not there"),
+            );
+        }
+    }
     for (&ino, inode) in &v.inodes {
         report.checked = report.checked.saturating_add(1);
         if v.orphans.contains(&ino) {
@@ -193,6 +248,7 @@ fn names(id: u64, v: &Subvolume, report: &mut CheckReport) {
 
 fn data(id: u64, v: &Subvolume, used: &mut Used, report: &mut CheckReport) -> Result<()> {
     let mut bytes: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut items: BTreeMap<u64, (u64, u8)> = BTreeMap::new();
     for (key, item) in &v.extents {
         let Some(inode) = v.inodes.get(&key.objectid) else {
             problem(
@@ -202,6 +258,8 @@ fn data(id: u64, v: &Subvolume, used: &mut Used, report: &mut CheckReport) -> Re
             continue;
         };
         let kind = u8_at(item, 20)?;
+        let seen = items.entry(key.objectid).or_insert((0, kind));
+        seen.0 = seen.0.saturating_add(1);
         let n = bytes.entry(key.objectid).or_insert(0);
         if kind == 0 {
             *n = n.saturating_add(le64(item, 8)?);
@@ -228,6 +286,15 @@ fn data(id: u64, v: &Subvolume, used: &mut Used, report: &mut CheckReport) -> Re
                     inode.nbytes()
                 ),
             );
+        }
+        if inode.mode() & S_IFMT == S_IFLNK {
+            let (count, kind) = items.get(&ino).copied().unwrap_or((0, 1));
+            if count != 1 || kind != 0 || inode.size() != have {
+                problem(
+                    report,
+                    format!("{id}: link {ino} is not one inline target of its size"),
+                );
+            }
         }
     }
     Ok(())

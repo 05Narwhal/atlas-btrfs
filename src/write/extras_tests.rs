@@ -1,0 +1,672 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (C) 2026 Julian A. Loy.
+
+//! Extended attributes, hard links (in `INODE_REF` and `INODE_EXTREF` items)
+//! and symbolic links through [`FileSystemWrite`] on an empty `mkfs.btrfs`
+//! volume: what they read back as, what is refused, and power cuts in each.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::ControlFlow;
+use std::sync::{Arc, OnceLock};
+
+use crate::{Btrfs, mount, mount_writable};
+use atlas_fs_core::error::{Error, Result};
+use atlas_fs_core::fs::{
+    DirBatch, DirProgress, FileSystem, FileSystemWrite, LinkKind, NewTimes, NodeId, NodeKind,
+    Stream,
+};
+use atlas_fs_core::io::block::{BlockTarget, MemTarget};
+use atlas_fs_core::testkit::{CutMode, run_crash_cuts};
+
+fn empty() -> &'static [u8] {
+    static IMAGE: OnceLock<Vec<u8>> = OnceLock::new();
+    IMAGE.get_or_init(|| {
+        use std::io::Read;
+        let mut out = Vec::new();
+        zstd::stream::read::Decoder::new(&include_bytes!("../fixtures/empty-writable.img.zst")[..])
+            .unwrap()
+            .read_to_end(&mut out)
+            .unwrap();
+        out
+    })
+}
+
+fn open(image: &[u8]) -> (Arc<MemTarget>, Btrfs) {
+    let target = Arc::new(MemTarget::new(image.to_vec()));
+    let volume = mount_writable(target.clone()).unwrap();
+    (target, volume)
+}
+
+fn w(volume: &Btrfs) -> &dyn FileSystemWrite {
+    volume.writer().unwrap()
+}
+
+fn clean(volume: &Btrfs) -> std::result::Result<(), String> {
+    let report = w(volume).check().map_err(|e| e.to_string())?;
+    if report.is_clean() && report.checked > 0 {
+        Ok(())
+    } else {
+        Err(format!("check: {:?}", report.problems))
+    }
+}
+
+// ---- helpers: paths, and every kind of change by path -----------------------
+
+fn split(path: &str) -> (&str, &str) {
+    path.rsplit_once('/').unwrap_or(("", path))
+}
+
+fn find(v: &Btrfs, path: &str) -> Result<NodeId> {
+    let mut at = v.root();
+    for name in path.split('/').filter(|n| !n.is_empty()) {
+        at = v
+            .lookup(at, name)?
+            .ok_or_else(|| Error::unsupported(format!("{path}: not found")))?;
+    }
+    Ok(at)
+}
+
+fn folder(v: &Btrfs, path: &str) -> Result<()> {
+    let (parent, name) = split(path);
+    w(v).create_dir(find(v, parent)?, name, &NewTimes::default())?;
+    Ok(())
+}
+
+fn file(v: &Btrfs, path: &str, data: &[u8]) -> Result<()> {
+    let (parent, name) = split(path);
+    w(v).create_file(
+        find(v, parent)?,
+        name,
+        &mut &data[..],
+        data.len() as u64,
+        &NewTimes::default(),
+        &mut |_| ControlFlow::Continue(()),
+    )?;
+    Ok(())
+}
+
+fn set(v: &Btrfs, path: &str, name: &str, value: &[u8]) -> Result<()> {
+    w(v).write_xattr(
+        find(v, path)?,
+        name,
+        &mut &value[..],
+        value.len() as u64,
+        &mut |_| ControlFlow::Continue(()),
+    )
+}
+
+fn unset(v: &Btrfs, path: &str, name: &str) -> Result<()> {
+    w(v).remove_xattr(find(v, path)?, name)
+}
+
+fn link(v: &Btrfs, from: &str, to: &str) -> Result<()> {
+    let (parent, name) = split(to);
+    w(v).link(find(v, from)?, find(v, parent)?, name)
+}
+
+fn drop_name(v: &Btrfs, path: &str) -> Result<()> {
+    let (parent, name) = split(path);
+    w(v).remove_name(find(v, parent)?, name)
+}
+
+fn symlink(v: &Btrfs, path: &str, target: &str) -> Result<()> {
+    let (parent, name) = split(path);
+    w(v).create_link(
+        find(v, parent)?,
+        name,
+        target,
+        LinkKind::Symlink { directory: false },
+        &NewTimes::default(),
+    )?;
+    Ok(())
+}
+
+fn remove(v: &Btrfs, path: &str) -> Result<()> {
+    w(v).remove(find(v, path)?)
+}
+
+fn rename(v: &Btrfs, from: &str, to: &str) -> Result<()> {
+    let (parent, name) = split(to);
+    w(v).rename(find(v, from)?, find(v, parent)?, name)
+}
+
+// ---- what a volume holds: one line per entry ---------------------------------
+
+fn fnv(bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .fold(0xCBF2_9CE4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01B3))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn list(v: &Btrfs, dir: NodeId) -> Vec<(NodeId, String, NodeKind)> {
+    let mut stream = v.read_dir(dir).unwrap();
+    let mut batch = DirBatch::new();
+    let mut out = Vec::new();
+    loop {
+        batch.clear();
+        let progress = stream.next_batch(&mut batch, 1024).unwrap();
+        out.extend(batch.iter().map(|e| (e.node, e.name.to_owned(), e.kind)));
+        if progress != DirProgress::More || batch.iter().next().is_none() {
+            return out;
+        }
+    }
+}
+
+/// `path|type|links|first path of the same inode|target|attributes`, sorted:
+/// the form `extras-verify.py` reads from a kernel mount.
+fn state(v: &Btrfs) -> Vec<String> {
+    let mut entries: Vec<(String, NodeId, NodeKind)> = Vec::new();
+    let mut todo = vec![(v.root(), String::new())];
+    while let Some((dir, prefix)) = todo.pop() {
+        for (node, name, kind) in list(v, dir) {
+            let path = format!("{prefix}{name}");
+            if kind == NodeKind::Directory {
+                todo.push((node, format!("{path}/")));
+            }
+            entries.push((path, node, kind));
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut first: BTreeMap<u64, String> = BTreeMap::new();
+    for (path, node, _) in &entries {
+        first.entry(node.0).or_insert_with(|| path.clone());
+    }
+    let mut out = Vec::new();
+    for (path, node, kind) in &entries {
+        let meta = v.metadata(*node).unwrap();
+        let (ty, target) = match kind {
+            NodeKind::Directory => ("dir", String::new()),
+            NodeKind::Symlink => ("link", meta.link_target.clone().unwrap_or_default()),
+            _ => {
+                let src = v.open(*node, Stream::Data).unwrap();
+                let mut data = vec![0u8; usize::try_from(src.len()).unwrap()];
+                if !data.is_empty() {
+                    src.read_at(0, &mut data).unwrap();
+                }
+                ("file", format!("{:016x}:{}", fnv(&data), data.len()))
+            }
+        };
+        let mut attrs: Vec<String> = v
+            .xattrs(*node)
+            .unwrap()
+            .into_iter()
+            .map(|x| {
+                let value = v.read_xattr(*node, &x.name, 1 << 20).unwrap().unwrap();
+                format!("{}={}", x.name, hex(&value))
+            })
+            .collect();
+        attrs.sort();
+        // A folder's names are its parent's business: only its link count shows.
+        let links = v.link_count(*node).unwrap();
+        out.push(format!(
+            "{path}|{ty}|{links}|{}|{target}|{}",
+            first[&node.0],
+            attrs.join(",")
+        ));
+    }
+    out
+}
+
+// ---- operations to cut -------------------------------------------------------
+
+type Step = Box<dyn Fn(&Btrfs) -> Result<()>>;
+
+struct Extra {
+    name: &'static str,
+    setup: Vec<Step>,
+    steps: Vec<Step>,
+}
+
+fn step(f: impl Fn(&Btrfs) -> Result<()> + 'static) -> Step {
+    Box::new(f)
+}
+
+fn long_name(i: usize) -> String {
+    format!("L{i:03}{}", "x".repeat(245))
+}
+
+fn extras() -> Vec<Extra> {
+    let big = vec![0x5Au8; 3000];
+    let near_cap = vec![0xA5u8; 12_000];
+    vec![
+        Extra {
+            name: "xattr",
+            setup: vec![
+                step(|v| file(v, "a", b"hello")),
+                step(|v| folder(v, "d")),
+                step(|v| file(v, "bystander", b"stays")),
+            ],
+            steps: vec![
+                step(|v| set(v, "a", "user.k", b"one")),
+                step(|v| set(v, "a", "user.k", b"replaced and longer")),
+                step(|v| set(v, "a", "user.empty", b"")),
+                step({
+                    let big = big.clone();
+                    move |v| set(v, "a", "security.big", &big)
+                }),
+                step(|v| set(v, "d", "trusted.dir", b"x")),
+                step(|v| unset(v, "a", "user.k")),
+                step(|v| unset(v, "a", "user.empty")),
+            ],
+        },
+        Extra {
+            name: "xattr-same-hash",
+            setup: vec![
+                step(|v| file(v, "a", b"hello")),
+                step(|v| file(v, "bystander", b"stays")),
+            ],
+            steps: vec![
+                step(|v| set(v, "a", "user.c1371838", b"one")),
+                step(|v| set(v, "a", "user.c2000402", b"two")),
+                step(|v| set(v, "a", "user.c1371838", b"three")),
+                step(|v| unset(v, "a", "user.c1371838")),
+                step(|v| unset(v, "a", "user.c2000402")),
+            ],
+        },
+        Extra {
+            name: "xattr-large",
+            setup: vec![
+                step(|v| file(v, "a", b"hello")),
+                step(|v| file(v, "b", b"hi")),
+                step(|v| file(v, "bystander", b"stays")),
+            ],
+            steps: vec![
+                step({
+                    let v = near_cap.clone();
+                    move |c| set(c, "a", "user.large", &v)
+                }),
+                step({
+                    let v = near_cap;
+                    move |c| set(c, "b", "user.large", &v)
+                }),
+                step(|c| unset(c, "a", "user.large")),
+            ],
+        },
+        Extra {
+            name: "link",
+            setup: vec![
+                step(|v| folder(v, "d")),
+                step(|v| file(v, "a", &vec![9u8; 20_000])),
+                step(|v| file(v, "bystander", b"stays")),
+            ],
+            steps: vec![
+                step(|v| link(v, "a", "d/b")),
+                step(|v| link(v, "a", "c")),
+                step(|v| drop_name(v, "a")),
+                step(|v| drop_name(v, "c")),
+                step(|v| drop_name(v, "d/b")),
+            ],
+        },
+        Extra {
+            name: "link-extref",
+            setup: {
+                let mut s = vec![step(|v| folder(v, "d")), step(|v| file(v, "f", b"shared"))];
+                s.push(step(|v| file(v, "bystander", b"stays")));
+                // 60 names of 249 bytes: the folder's reference item is nearly full.
+                for i in 0..60 {
+                    s.push(step(move |v| link(v, "f", &format!("d/{}", long_name(i)))));
+                }
+                s
+            },
+            steps: vec![
+                step(|v| link(v, "f", &format!("d/{}", long_name(60)))),
+                step(|v| link(v, "f", &format!("d/{}", long_name(61)))),
+                step(|v| drop_name(v, &format!("d/{}", long_name(61)))),
+                step(|v| drop_name(v, &format!("d/{}", long_name(3)))),
+                step(|v| drop_name(v, &format!("d/{}", long_name(60)))),
+            ],
+        },
+        Extra {
+            name: "symlink",
+            setup: vec![
+                step(|v| file(v, "a", b"hello")),
+                step(|v| folder(v, "d")),
+                step(|v| file(v, "bystander", b"stays")),
+            ],
+            steps: vec![
+                step(|v| symlink(v, "s", "a")),
+                step(|v| symlink(v, "d/long", &"p".repeat(4000))),
+                step(|v| rename(v, "s", "d/s2")),
+                step(|v| remove(v, "d/long")),
+                step(|v| remove(v, "d/s2")),
+            ],
+        },
+    ]
+}
+
+fn prepared(op: &Extra) -> Vec<u8> {
+    let (target, volume) = open(empty());
+    for s in &op.setup {
+        s(&volume).unwrap_or_else(|e| panic!("{}: setup: {e}", op.name));
+    }
+    w(&volume).close().unwrap();
+    target.snapshot()
+}
+
+/// The states between the steps, from a run with no cut.
+fn boundaries(op: &Extra, start: &[u8]) -> BTreeSet<Vec<String>> {
+    let (_, volume) = open(start);
+    let mut out = BTreeSet::from([state(&volume)]);
+    for s in &op.steps {
+        s(&volume).unwrap_or_else(|e| panic!("{}: {e}", op.name));
+        clean(&volume).unwrap_or_else(|e| panic!("{}: {e}", op.name));
+        out.insert(state(&volume));
+    }
+    out
+}
+
+fn dump_folder() -> Option<std::path::PathBuf> {
+    std::env::var_os("DISK_ATLAS_BTRFS_CUTS").map(Into::into)
+}
+
+#[test]
+fn the_extras_read_back_and_check_clean() {
+    for op in extras() {
+        let start = prepared(&op);
+        let (target, volume) = open(&start);
+        for s in &op.steps {
+            s(&volume).unwrap_or_else(|e| panic!("{}: {e}", op.name));
+        }
+        clean(&volume).unwrap_or_else(|e| panic!("{}: {e}", op.name));
+        let held = state(&volume);
+        w(&volume).close().unwrap();
+        let again = mount(target.clone()).unwrap();
+        assert_eq!(state(&again), held, "{} reopened", op.name);
+        assert!(
+            held.iter().any(|l| l.starts_with("bystander|")),
+            "{}: the bystander is gone",
+            op.name
+        );
+        if let Some(folder) = dump_folder() {
+            std::fs::write(folder.join(format!("done-{}.img", op.name)), target.snapshot())
+                .unwrap();
+            std::fs::write(folder.join(format!("done-{}.state", op.name)), held.join("\n"))
+                .unwrap();
+        }
+    }
+}
+
+fn cuts(mode: CutMode, label: &str) {
+    for op in extras() {
+        let start = prepared(&op);
+        let ok = boundaries(&op, &start);
+        let mut kept = BTreeMap::new();
+        let found = run_crash_cuts(
+            mode,
+            &mut || start.clone(),
+            &mut |device: Arc<dyn BlockTarget>| {
+                let volume = mount_writable(device)?;
+                for s in &op.steps {
+                    s(&volume)?;
+                }
+                w(&volume).close()
+            },
+            &mut |_, image| {
+                let target = Arc::new(MemTarget::new(image.to_vec()));
+                let volume = mount_writable(target).map_err(|e| e.to_string())?;
+                clean(&volume)?;
+                if ok.contains(&state(&volume)) {
+                    let supers: Vec<u8> = [0x1_0000usize, 0x400_0000]
+                        .iter()
+                        .flat_map(|&at| image[at..at + 4096].to_vec())
+                        .collect();
+                    kept.insert(supers, image.to_vec());
+                    Ok(())
+                } else {
+                    Err("a state that is none of the steps' own".to_owned())
+                }
+            },
+        )
+        .unwrap_or_else(|e| panic!("{}: {e}", op.name));
+        assert!(found.is_clean(), "{} ({label}): {found}", op.name);
+        if let Some(folder) = dump_folder() {
+            for (i, image) in kept.values().enumerate() {
+                std::fs::write(folder.join(format!("cut-{}-{label}-{i}.img", op.name)), image)
+                    .unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn a_cut_in_any_extra_leaves_a_state_between_the_steps() {
+    cuts(CutMode::Fail, "fail");
+}
+
+#[test]
+fn a_torn_write_in_any_extra_leaves_a_state_between_the_steps() {
+    cuts(CutMode::TearSector, "torn");
+}
+
+// ---- what each kind does and refuses -------------------------------------------
+
+fn value(v: &Btrfs, path: &str, name: &str) -> Option<Vec<u8>> {
+    v.read_xattr(find(v, path).unwrap(), name, 1 << 20).unwrap()
+}
+
+#[test]
+fn attributes_are_set_replaced_listed_and_removed() {
+    let (target, v) = open(empty());
+    file(&v, "a", b"x").unwrap();
+    folder(&v, "d").unwrap();
+    set(&v, "a", "user.one", b"1").unwrap();
+    set(&v, "a", "user.two", b"").unwrap();
+    set(&v, "a", "user.one", b"replaced").unwrap();
+    set(&v, "d", "security.sel", &[0, 1, 2, 255]).unwrap();
+    assert_eq!(value(&v, "a", "user.one").unwrap(), b"replaced");
+    assert_eq!(value(&v, "a", "user.two").unwrap(), b"");
+    assert_eq!(value(&v, "a", "user.none"), None);
+    let mut names: Vec<String> = v
+        .xattrs(find(&v, "a").unwrap())
+        .unwrap()
+        .into_iter()
+        .map(|x| x.name)
+        .collect();
+    names.sort();
+    assert_eq!(names, ["user.one", "user.two"]);
+    assert!(matches!(
+        v.read_xattr(find(&v, "a").unwrap(), "user.one", 3),
+        Err(Error::Unsupported(_))
+    ));
+    // Names that hash alike live in one item and go one by one.
+    set(&v, "a", "user.c1371838", b"first").unwrap();
+    set(&v, "a", "user.c2000402", b"second").unwrap();
+    unset(&v, "a", "user.c1371838").unwrap();
+    assert_eq!(value(&v, "a", "user.c1371838"), None);
+    assert_eq!(value(&v, "a", "user.c2000402").unwrap(), b"second");
+    unset(&v, "a", "user.c2000402").unwrap();
+    assert!(matches!(
+        unset(&v, "a", "user.c2000402"),
+        Err(Error::NoSuchStream { .. })
+    ));
+    // The largest value, and what is refused.
+    let most = super::xattr::cap(16384) - "user.max".len();
+    set(&v, "a", "user.max", &vec![1u8; most]).unwrap();
+    assert!(matches!(
+        set(&v, "a", "user.max", &vec![1u8; most + 1]),
+        Err(Error::Unsupported(_))
+    ));
+    for bad in ["", "plain", "user.", "user.a\0b", &format!("user.{}", "n".repeat(251))] {
+        assert!(
+            matches!(set(&v, "a", bad, b"v"), Err(Error::InvalidName { .. })),
+            "{bad:?}"
+        );
+    }
+    for property in ["btrfs.compression", "btrfs.anything"] {
+        assert!(matches!(
+            set(&v, "a", property, b"zstd"),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            unset(&v, "a", property),
+            Err(Error::Unsupported(_))
+        ));
+    }
+    clean(&v).unwrap();
+    w(&v).close().unwrap();
+    let again = mount(target).unwrap();
+    assert_eq!(state(&again), state(&v));
+}
+
+#[test]
+fn access_control_lists_are_kept_in_the_form_the_kernel_reads() {
+    let (_, v) = open(empty());
+    file(&v, "f", b"x").unwrap();
+    folder(&v, "d").unwrap();
+    // As `setfacl -m u:1000:r` leaves it (measured).
+    let acl = hex_to_bytes("0200000001000600ffffffff02000400e803000004000400ffffffff10000400ffffffff20000400ffffffff");
+    set(&v, "f", "system.posix_acl_access", &acl).unwrap();
+    set(&v, "d", "system.posix_acl_default", &acl).unwrap();
+    assert_eq!(value(&v, "f", "system.posix_acl_access").unwrap(), acl);
+    assert!(set(&v, "f", "system.posix_acl_default", &acl).is_err());
+    assert!(set(&v, "f", "system.posix_acl_access", b"not an acl").is_err());
+    assert!(set(&v, "f", "system.other", &acl).is_err());
+    let mut bad_tag = acl.clone();
+    bad_tag[4] = 9;
+    assert!(set(&v, "f", "system.posix_acl_access", &bad_tag).is_err());
+    clean(&v).unwrap();
+}
+
+fn hex_to_bytes(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_file_with_several_names_goes_by_its_names() {
+    let (target, v) = open(empty());
+    folder(&v, "d").unwrap();
+    file(&v, "a", &vec![3u8; 50_000]).unwrap();
+    link(&v, "a", "d/b").unwrap();
+    link(&v, "a", "c").unwrap();
+    let node = find(&v, "a").unwrap();
+    assert_eq!(v.link_count(node).unwrap(), 3);
+    assert_eq!(find(&v, "d/b").unwrap(), node);
+    clean(&v).unwrap();
+    // One node, three names: the node alone cannot say which to move or remove.
+    assert!(matches!(remove(&v, "a"), Err(Error::Unsupported(_))));
+    assert!(matches!(rename(&v, "a", "z"), Err(Error::Unsupported(_))));
+    // What cannot be linked.
+    assert!(matches!(link(&v, "d", "dd"), Err(Error::Unsupported(_))));
+    assert!(matches!(link(&v, "a", "c"), Err(Error::AlreadyExists { .. })));
+    assert!(matches!(link(&v, "a", "bad/name"), Err(Error::NotFound { .. } | Error::Unsupported(_))));
+    let support = w(&v).write_support(node);
+    assert!(support.links.is_yes() && support.streams.is_yes() && support.overwrite.is_yes());
+    assert!(w(&v).write_support(v.root()).links.is_yes());
+    assert!(!w(&v).write_support(find(&v, "d").unwrap()).links.is_yes());
+    drop_name(&v, "a").unwrap();
+    assert_eq!(v.link_count(node).unwrap(), 2);
+    assert!(v.lookup(v.root(), "a").unwrap().is_none());
+    // The data is still there under the other names.
+    drop_name(&v, "c").unwrap();
+    let kept = v.open(find(&v, "d/b").unwrap(), Stream::Data).unwrap();
+    let mut got = vec![0u8; 50_000];
+    kept.read_at(0, &mut got).unwrap();
+    assert!(got.iter().all(|&b| b == 3));
+    clean(&v).unwrap();
+    let free = v.info().free_bytes.unwrap();
+    drop_name(&v, "d/b").unwrap();
+    assert!(v.info().free_bytes.unwrap() > free, "the data was not freed");
+    assert!(v.lookup(find(&v, "d").unwrap(), "b").unwrap().is_none());
+    clean(&v).unwrap();
+    // Removing a folder by its name, and a name that is not there.
+    assert!(matches!(drop_name(&v, "d/b"), Err(Error::NotFound { .. })));
+    drop_name(&v, "d").unwrap();
+    clean(&v).unwrap();
+    w(&v).close().unwrap();
+    assert_eq!(state(&mount(target).unwrap()), state(&v));
+}
+
+#[test]
+fn names_past_what_one_reference_item_holds_go_in_extended_references() {
+    let (target, v) = open(empty());
+    folder(&v, "d").unwrap();
+    folder(&v, "e").unwrap();
+    file(&v, "f", b"shared").unwrap();
+    for i in 0..100 {
+        link(&v, "f", &format!("d/{}", long_name(i))).unwrap();
+    }
+    link(&v, "f", "e/other").unwrap();
+    let node = find(&v, "f").unwrap();
+    assert_eq!(v.link_count(node).unwrap(), 102);
+    clean(&v).unwrap();
+    // Names in the first item and in the later ones, removed in a mixed order.
+    for i in [0, 99, 59, 60, 61, 30, 98] {
+        drop_name(&v, &format!("d/{}", long_name(i))).unwrap();
+    }
+    assert_eq!(v.link_count(node).unwrap(), 95);
+    clean(&v).unwrap();
+    for i in 0..100 {
+        if ![0, 99, 59, 60, 61, 30, 98].contains(&i) {
+            drop_name(&v, &format!("d/{}", long_name(i))).unwrap();
+        }
+    }
+    drop_name(&v, "f").unwrap();
+    assert_eq!(v.link_count(node).unwrap(), 1);
+    clean(&v).unwrap();
+    w(&v).close().unwrap();
+    let again = mount(target).unwrap();
+    assert_eq!(state(&again), state(&v));
+    drop_name(&again_writer(&v), "e/other").unwrap_or(());
+}
+
+/// A second handle on the same state is the volume itself.
+fn again_writer(v: &Btrfs) -> &Btrfs {
+    v
+}
+
+#[test]
+fn symbolic_links_are_made_read_back_and_removed() {
+    let (target, v) = open(empty());
+    file(&v, "a", b"hello").unwrap();
+    folder(&v, "d").unwrap();
+    symlink(&v, "s", "a").unwrap();
+    symlink(&v, "d/abs", "/no/such/place").unwrap();
+    let longest = "q".repeat(4095);
+    symlink(&v, "d/longest", &longest).unwrap();
+    let meta = v.metadata(find(&v, "s").unwrap()).unwrap();
+    assert_eq!(meta.kind, NodeKind::Symlink);
+    assert_eq!(meta.link_target.as_deref(), Some("a"));
+    assert_eq!(v.metadata(find(&v, "d/longest").unwrap()).unwrap().link_target.unwrap(), longest);
+    assert_eq!(
+        v.metadata(find(&v, "s").unwrap()).unwrap().owner.unwrap().mode & 0o7777,
+        0o777
+    );
+    // Refused: an empty target, a zero byte, 4096 bytes, a name taken, junctions.
+    assert!(matches!(symlink(&v, "e", ""), Err(Error::Unsupported(_))));
+    assert!(matches!(symlink(&v, "e", "a\0b"), Err(Error::Unsupported(_))));
+    assert!(matches!(
+        symlink(&v, "e", &"q".repeat(4096)),
+        Err(Error::Unsupported(_))
+    ));
+    assert!(matches!(symlink(&v, "s", "a"), Err(Error::AlreadyExists { .. })));
+    let junction = w(&v).create_link(
+        v.root(),
+        "j",
+        "a",
+        LinkKind::Junction,
+        &NewTimes::default(),
+    );
+    assert!(matches!(junction, Err(Error::Unsupported(_))));
+    // Attributes: user.* is for files and folders only.
+    let node = find(&v, "s").unwrap();
+    assert!(set(&v, "s", "user.x", b"1").is_err());
+    set(&v, "s", "security.x", b"1").unwrap();
+    assert!(w(&v).write_support(node).streams.is_yes());
+    assert!(!w(&v).write_support(node).overwrite.is_yes());
+    assert!(w(&v).overwrite(node, &mut &b"x"[..], 1, &NewTimes::default(), &mut |_| ControlFlow::Continue(())).is_err());
+    clean(&v).unwrap();
+    remove(&v, "d/longest").unwrap();
+    rename(&v, "s", "d/moved").unwrap();
+    remove(&v, "d/moved").unwrap();
+    remove(&v, "d/abs").unwrap();
+    clean(&v).unwrap();
+    w(&v).close().unwrap();
+    assert_eq!(state(&mount(target).unwrap()), state(&v));
+}
