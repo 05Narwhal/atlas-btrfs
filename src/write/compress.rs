@@ -29,8 +29,8 @@ pub(crate) const PIECE: usize = 128 * 1024;
 /// The most compressed bytes an inline extent holds.
 pub(crate) const INLINE_MAX: usize = 2048;
 
-const INCOMPAT_LZO: u64 = 1 << 3;
-const INCOMPAT_ZSTD: u64 = 1 << 4;
+pub(super) const INCOMPAT_LZO: u64 = 1 << 3;
+pub(super) const INCOMPAT_ZSTD: u64 = 1 << 4;
 const DEFAULT_LEVEL: i32 = 3;
 const ZLIB_MAX: i32 = 9;
 const ZSTD_MAX: i32 = 15;

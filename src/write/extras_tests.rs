@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 use std::sync::{Arc, OnceLock};
 
+use crate::tree::{EXTENT_DATA, Key};
 use crate::{Btrfs, mount, mount_writable};
 use atlas_fs_core::error::{Error, Result};
 use atlas_fs_core::fs::{
@@ -301,6 +302,9 @@ fn compressed(name: &'static str, prop: &'static [u8]) -> Extra {
             step(|v| symlink(v, "d/ln", "tiny")),
             step(|v| overwrite(v, "d/five", &text(70_000, 9))),
             step(|v| overwrite(v, "d/many", &noise(5000, 10))),
+            step(|v| remove(v, "d/piece")),
+            step(|v| remove(v, "d/inline")),
+            step(|v| rename(v, "d/plus", "d/sub/plus2")),
             step(|v| set(v, "d", "btrfs.compression", b"none")),
             step(|v| file(v, "d/off", &text(50_000, 11))),
             step(|v| set(v, "d", "btrfs.compression", b"")),
@@ -308,6 +312,105 @@ fn compressed(name: &'static str, prop: &'static [u8]) -> Extra {
             step(|v| overwrite(v, "d/sub/x", &text(33_000, 12))),
         ],
     }
+}
+
+/// The compression byte and the kind byte of every file extent item of the
+/// file at `path`, in key order.
+fn extent_kinds(v: &Btrfs, path: &str) -> Vec<(u8, u8)> {
+    let view = v.view();
+    let loc = view.unpack(find(v, path).unwrap()).unwrap();
+    let tx = crate::write::tx::Tx::begin(Arc::clone(&view.trees)).unwrap();
+    tx.items(loc.root, Key::new(loc.ino, EXTENT_DATA, 0), |k| {
+        k.objectid == loc.ino && k.ty == EXTENT_DATA
+    })
+    .unwrap()
+    .into_iter()
+    .map(|(_, item)| (item[16], item[20]))
+    .collect()
+}
+
+fn incompat_of(image: &[u8]) -> u64 {
+    u64::from_le_bytes(image[0x1_0000 + 0xBC..0x1_0000 + 0xC4].try_into().unwrap())
+}
+
+#[test]
+fn compressed_data_is_stored_compressed_and_the_bits_are_set() {
+    let before = incompat_of(empty());
+    for (prop, code, bit) in [
+        (&b"zstd:5"[..], 3u8, 1u64 << 4),
+        (&b"zlib"[..], 1, 0),
+        (&b"lzo"[..], 2, 1 << 3),
+        // The flag with no algorithm is zlib.
+        (&b"zlib:9"[..], 1, 0),
+    ] {
+        let (target, v) = open(empty());
+        folder(&v, "d").unwrap();
+        set(&v, "d", "btrfs.compression", prop).unwrap();
+        file(&v, "d/tiny", b"ab").unwrap();
+        file(&v, "d/inline", &text(1500, 1)).unwrap();
+        file(&v, "d/sector", &text(4096, 2)).unwrap();
+        file(&v, "d/many", &text(300_000, 6)).unwrap();
+        file(&v, "d/noise", &noise(100_000, 7)).unwrap();
+        folder(&v, "d/sub").unwrap();
+        symlink(&v, "d/ln", "tiny").unwrap();
+        file(&v, "plain", &text(50_000, 3)).unwrap();
+        let name = String::from_utf8_lossy(prop).into_owned();
+        // 2 bytes: the compressed form is longer, so a plain inline item.
+        assert_eq!(extent_kinds(&v, "d/tiny"), [(0, 0)], "{name}");
+        // Compressed inline extents (one sector or less, 2048 compressed bytes at most).
+        assert_eq!(extent_kinds(&v, "d/inline"), [(code, 0)], "{name}");
+        assert_eq!(extent_kinds(&v, "d/sector"), [(code, 0)], "{name}");
+        // 300 000 bytes: pieces of 128 KiB, every one compressed.
+        assert_eq!(extent_kinds(&v, "d/many"), [(code, 1); 3], "{name}");
+        // Noise stays plain, in whole.
+        assert!(
+            extent_kinds(&v, "d/noise").iter().all(|&k| k == (0, 1)),
+            "{name}"
+        );
+        // A file outside the folder is plain.
+        assert_eq!(extent_kinds(&v, "plain"), [(0, 1)], "{name}");
+        // The files inherit the property, a link does not carry the attribute.
+        assert_eq!(
+            value(&v, "d/many", "btrfs.compression").unwrap(),
+            prop.split(|&b| b == b':').next().unwrap(),
+            "{name}"
+        );
+        assert_eq!(value(&v, "d/ln", "btrfs.compression"), None);
+        clean(&v).unwrap();
+        w(&v).close().unwrap();
+        assert_eq!(incompat_of(&target.snapshot()), before | bit, "{name}");
+        // The data reads back.
+        let again = mount(target).unwrap();
+        assert_eq!(state(&again), state(&v), "{name}");
+    }
+}
+
+#[test]
+fn a_cleared_property_and_the_off_property_keep_data_plain() {
+    let (_, v) = open(empty());
+    folder(&v, "d").unwrap();
+    set(&v, "d", "btrfs.compression", b"zstd").unwrap();
+    set(&v, "d", "btrfs.compression", b"no").unwrap();
+    file(&v, "d/a", &text(20_000, 1)).unwrap();
+    assert_eq!(extent_kinds(&v, "d/a"), [(0, 1)]);
+    assert_eq!(value(&v, "d/a", "btrfs.compression"), None);
+    set(&v, "d", "btrfs.compression", b"zstd").unwrap();
+    file(&v, "d/b", &text(20_000, 1)).unwrap();
+    assert_eq!(extent_kinds(&v, "d/b"), [(3, 1)]);
+    set(&v, "d", "btrfs.compression", b"").unwrap();
+    file(&v, "d/c", &text(20_000, 1)).unwrap();
+    assert_eq!(extent_kinds(&v, "d/c"), [(0, 1)]);
+    // A value the kernel refuses, and the property on a link.
+    assert!(matches!(
+        set(&v, "d", "btrfs.compression", b"ZSTD"),
+        Err(Error::Unsupported(_))
+    ));
+    symlink(&v, "d/ln", "a").unwrap();
+    assert!(matches!(
+        set(&v, "d/ln", "btrfs.compression", b"zstd"),
+        Err(Error::Unsupported(_))
+    ));
+    clean(&v).unwrap();
 }
 
 fn extras() -> Vec<Extra> {

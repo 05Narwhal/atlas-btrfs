@@ -19,6 +19,7 @@ use super::super::tree::{
     DIR_INDEX, DIR_ITEM, EXTENT_DATA, INODE_EXTREF, INODE_ITEM, INODE_REF, Key, Trees, XATTR_ITEM,
 };
 use super::check;
+use super::compress::{INCOMPAT_LZO, INCOMPAT_ZSTD};
 use super::links::extref_entries;
 use super::ops::{
     CSUM_OBJECT, CSUM_TREE_ID, EXTENT_CSUM, InodeItem, NODATASUM, S_IFLNK, S_IFMT, inode_refs, per,
@@ -155,6 +156,8 @@ struct Used {
     refs: BTreeMap<(u64, u64), u64>,
     /// Extents whose bytes need checksums.
     summed: BTreeSet<(u64, u64)>,
+    /// The incompat bits the compression of those extents needs.
+    needs: u64,
 }
 
 fn names(id: u64, v: &Subvolume, report: &mut CheckReport) {
@@ -255,6 +258,18 @@ fn data(id: u64, v: &Subvolume, used: &mut Used, report: &mut CheckReport) -> Re
             continue;
         };
         let kind = u8_at(item, 20)?;
+        match u8_at(item, 16)? {
+            0 | 1 => {}
+            2 => used.needs |= INCOMPAT_LZO,
+            3 => used.needs |= INCOMPAT_ZSTD,
+            other => problem(
+                report,
+                format!(
+                    "{id}: inode {} has data compressed with an unknown kind {other}",
+                    key.objectid
+                ),
+            ),
+        }
         let seen = items.entry(key.objectid).or_insert((0, kind));
         seen.0 = seen.0.saturating_add(1);
         let n = bytes.entry(key.objectid).or_insert(0);
@@ -410,5 +425,15 @@ pub(crate) fn check(trees: Arc<Trees>) -> Result<CheckReport> {
         data(id, &v, &mut used, &mut report)?;
     }
     extents_and_sums(&tx, &used, &mut report)?;
+    if used.needs & !sb.incompat != 0 {
+        problem(
+            &mut report,
+            format!(
+                "data is compressed with LZO or zstd and the superblock lacks the feature bit ({:#x} of {:#x})",
+                used.needs & !sb.incompat,
+                sb.incompat
+            ),
+        );
+    }
     Ok(report)
 }

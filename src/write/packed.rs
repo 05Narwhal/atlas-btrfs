@@ -35,7 +35,7 @@ fn store(tx: &Tx, target: &dyn BlockTarget, flags: u64, at: u64, bytes: &[u8]) -
     let sb = tx.txn.trees().superblock();
     let csum = sb.csum;
     let sector = usize::try_from(sb.sector_size).map_err(|_| other("sector size"))?;
-    let step = IO_CHUNK as usize;
+    let step = usize::try_from(IO_CHUNK).map_err(|_| other("write length"))?;
     let mut sums = Vec::new();
     let mut done = 0usize;
     for part in bytes.chunks(step) {
