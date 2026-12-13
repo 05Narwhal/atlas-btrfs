@@ -102,6 +102,24 @@ fn data(len: u64, fill: u8) -> impl Read {
     std::io::repeat(fill).take(len)
 }
 
+/// Bytes that compress partly: stretches of one byte between noise.
+fn mixed(len: u64, seed: u64) -> impl Read {
+    let mut x = seed | 1;
+    let bytes: Vec<u8> = (0..len)
+        .map(|at| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            if (at / 300) % 3 == 0 {
+                x.to_le_bytes()[3]
+            } else {
+                7
+            }
+        })
+        .collect();
+    std::io::Cursor::new(bytes)
+}
+
 const KINDS: [(&[u8], ChecksumKind); 5] = [
     (
         include_bytes!("fixtures/empty-writable.img.zst"),
@@ -263,7 +281,18 @@ fn step(volume: &dyn FileSystem, w: &dyn FileSystemWrite, input: &mut Input<'_>)
     let len = (input.word() as u64) * 3;
     match op {
         0 => drop(w.create_dir(node, name, &times)),
+        1 if (len / 3).is_multiple_of(3) => drop(w.create_file(
+            node,
+            name,
+            &mut mixed(len, len | 1),
+            len,
+            &times,
+            &mut nothing,
+        )),
         1 => drop(w.create_file(node, name, &mut data(len, 7), len, &times, &mut nothing)),
+        2 if (len / 3).is_multiple_of(2) => {
+            drop(w.overwrite(node, &mut mixed(len, len | 1), len, &times, &mut nothing));
+        }
         2 => drop(w.overwrite(node, &mut data(len, 9), len, &times, &mut nothing)),
         3 => {
             let to = pick_node(volume, input);
@@ -295,8 +324,23 @@ fn step(volume: &dyn FileSystem, w: &dyn FileSystemWrite, input: &mut Input<'_>)
                 3 => format!("security.{name}"),
                 _ => "btrfs.compression".to_owned(),
             };
-            let size = len % 4000;
-            drop(w.write_xattr(node, &attr, &mut data(size, 5), size, &mut nothing));
+            if len % 5 == 4 {
+                // The compression property: valid values and refused ones.
+                const VALUES: [&[u8]; 8] = [
+                    b"zstd", b"zlib:3", b"lzo", b"none", b"", b"zstd:15", b"no", b"bogus",
+                ];
+                let value = VALUES[(len / 5) as usize % VALUES.len()];
+                drop(w.write_xattr(
+                    node,
+                    &attr,
+                    &mut &value[..],
+                    value.len() as u64,
+                    &mut nothing,
+                ));
+            } else {
+                let size = len % 4000;
+                drop(w.write_xattr(node, &attr, &mut data(size, 5), size, &mut nothing));
+            }
         }
         9 => {
             let attr = if len.is_multiple_of(2) {
