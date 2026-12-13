@@ -653,6 +653,114 @@ fn a_torn_write_in_any_extra_leaves_a_state_between_the_steps() {
     cuts(CutMode::TearSector, "torn");
 }
 
+/// A 64 MiB file of compressible data written into a folder that compresses,
+/// per algorithm: read back, checked, timed, and cut at the usual points. With
+/// `DISK_ATLAS_BTRFS_CUTS` the finished images (and, for LZO, the cut states)
+/// are left there.
+#[test]
+#[ignore = "large: a 64 MiB file per algorithm, cut at every point; run with --release"]
+#[allow(clippy::print_stderr)]
+fn the_heavy_compressed_file() {
+    let roomy = {
+        use std::io::Read;
+        let mut out = Vec::new();
+        zstd::stream::read::Decoder::new(
+            &include_bytes!("../fixtures/empty-writable-256m.img.zst")[..],
+        )
+        .unwrap()
+        .read_to_end(&mut out)
+        .unwrap();
+        out
+    };
+    let big = text(64 << 20, 21);
+    for (name, prop) in [("zstd", &b"zstd"[..]), ("zlib", b"zlib"), ("lzo", b"lzo")] {
+        let (target, v) = open(&roomy);
+        folder(&v, "d").unwrap();
+        set(&v, "d", "btrfs.compression", prop).unwrap();
+        w(&v).close().unwrap();
+        let start = target.snapshot();
+        let (target, v) = open(&start);
+        let began = std::time::Instant::now();
+        file(&v, "d/big", &big).unwrap();
+        let wrote = began.elapsed();
+        clean(&v).unwrap();
+        let kinds = extent_kinds(&v, "d/big");
+        assert!(kinds.len() >= 512, "{name}: {} extents", kinds.len());
+        assert!(
+            kinds.iter().all(|&(c, k)| c == v_code(name) && k == 1),
+            "{name}: not every piece is compressed"
+        );
+        let held = state(&v);
+        w(&v).close().unwrap();
+        let again = mount(target.clone()).unwrap();
+        assert_eq!(state(&again), held, "{name} reopened");
+        eprintln!(
+            "{name}: 64 MiB written in {:.2} s ({:.0} MiB/s), {} extents",
+            wrote.as_secs_f64(),
+            64.0 / wrote.as_secs_f64(),
+            kinds.len()
+        );
+        if let Some(folder) = dump_folder() {
+            std::fs::write(folder.join(format!("heavy-{name}.img")), target.snapshot()).unwrap();
+            std::fs::write(folder.join(format!("heavy-{name}.state")), held.join("\n")).unwrap();
+        }
+        // Cuts: every distinct state is the one before or the one after.
+        let before = {
+            let (_, v) = open(&start);
+            state(&v)
+        };
+        let mut kept = BTreeMap::new();
+        let found = run_crash_cuts(
+            CutMode::Fail,
+            &mut || start.clone(),
+            &mut |device: Arc<dyn BlockTarget>| {
+                let volume = mount_writable(device)?;
+                file(&volume, "d/big", &big)?;
+                w(&volume).close()
+            },
+            &mut |_, image| {
+                let target = Arc::new(MemTarget::new(image.to_vec()));
+                let volume = mount_writable(target).map_err(|e| e.to_string())?;
+                clean(&volume)?;
+                let now = state(&volume);
+                if now == before || now == held {
+                    let supers: Vec<u8> = [0x1_0000usize, 0x400_0000]
+                        .iter()
+                        .flat_map(|&at| image[at..at + 4096].to_vec())
+                        .collect();
+                    if name == "lzo" {
+                        kept.insert(supers, (image.to_vec(), now));
+                    }
+                    Ok(())
+                } else {
+                    Err("a state that is none of the steps' own".to_owned())
+                }
+            },
+        )
+        .unwrap();
+        assert!(found.is_clean(), "{name}: {found}");
+        eprintln!("{name}: {found}");
+        if let Some(folder) = dump_folder() {
+            for (i, (image, now)) in kept.values().enumerate() {
+                std::fs::write(folder.join(format!("heavycut-{name}-{i}.img")), image).unwrap();
+                std::fs::write(
+                    folder.join(format!("heavycut-{name}-{i}.state")),
+                    now.join("\n"),
+                )
+                .unwrap();
+            }
+        }
+    }
+}
+
+fn v_code(name: &str) -> u8 {
+    match name {
+        "zlib" => 1,
+        "lzo" => 2,
+        _ => 3,
+    }
+}
+
 // ---- what each kind does and refuses -------------------------------------------
 
 fn value(v: &Btrfs, path: &str, name: &str) -> Option<Vec<u8>> {

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+Compressed writes: files whose `btrfs.compression` property (or their folder's) names zstd, zlib or LZO are written in compressed extents, with the superblock's incompat bit set by the first zstd or LZO extent or property; `btrfs.compression` can be set and removed. New dependency: `lzokay-native` (MIT).
+
 ## 26.0.3-a
 
 Tree block and superblock checksums are verified for all four kinds (crc32c, xxhash64, sha256, blake2b); before, only crc32c was. New dependencies: `sha2` and `blake2`. Groundwork for writing, not public yet: the chunk map keeps both copies of a DUP chunk, and a copy-on-write tree writer edits, splits and joins tree blocks.
