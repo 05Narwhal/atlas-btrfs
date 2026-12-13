@@ -1235,3 +1235,68 @@ fn a_volume_without_extended_references_refuses_the_overflow() {
         "the extended reference bit was set: {flags:#x}"
     );
 }
+
+/// The compressed write path on a volume kept in a file on a real drive, not in
+/// memory: `DISK_ATLAS_BTRFS_DISK=<folder on the drive to measure>`, optionally
+/// `DISK_ATLAS_BTRFS_REAL=<a real file>` (its first 64 MiB is the data; else
+/// text-like data). Per algorithm and for a plain folder: 64 MiB written and
+/// timed through the file's own positional I/O, then read back, checked and
+/// remounted.
+#[test]
+#[ignore = "writes 64 MiB per algorithm into DISK_ATLAS_BTRFS_DISK; run with --release"]
+#[allow(clippy::print_stderr)]
+fn compressed_writes_to_an_image_file_on_a_real_drive() {
+    use std::io::Read;
+    let folder_path = std::path::PathBuf::from(std::env::var("DISK_ATLAS_BTRFS_DISK").unwrap());
+    let mut roomy = Vec::new();
+    zstd::stream::read::Decoder::new(
+        &include_bytes!("../fixtures/empty-writable-256m.img.zst")[..],
+    )
+    .unwrap()
+    .read_to_end(&mut roomy)
+    .unwrap();
+    let (big, label) = match std::env::var("DISK_ATLAS_BTRFS_REAL") {
+        Ok(real) => {
+            let mut data = Vec::new();
+            std::fs::File::open(&real)
+                .unwrap()
+                .take(64 << 20)
+                .read_to_end(&mut data)
+                .unwrap();
+            (data, "real file")
+        }
+        Err(_) => (text(64 << 20, 21), "text-like data"),
+    };
+    for (name, prop) in [
+        ("plain", &b""[..]),
+        ("zstd", b"zstd"),
+        ("zlib", b"zlib"),
+        ("lzo", b"lzo"),
+    ] {
+        let path = folder_path.join(format!("disk-{name}.img"));
+        std::fs::write(&path, &roomy).unwrap();
+        let target = Arc::new(atlas_fs_core::io::file::FileTarget::open(&path).unwrap());
+        let v = mount_writable(target.clone()).unwrap();
+        folder(&v, "d").unwrap();
+        if !prop.is_empty() {
+            set(&v, "d", "btrfs.compression", prop).unwrap();
+        }
+        w(&v).close().unwrap();
+        let v = mount_writable(target.clone()).unwrap();
+        let began = std::time::Instant::now();
+        file(&v, "d/big", &big).unwrap();
+        w(&v).close().unwrap();
+        let wrote = began.elapsed();
+        let v = mount_writable(target.clone()).unwrap();
+        clean(&v).unwrap();
+        let kinds = extent_kinds(&v, "d/big");
+        let packed = kinds.iter().filter(|&&(c, _)| c != 0).count();
+        eprintln!(
+            "{name} ({label}, {} MiB): {:.2} s ({:.0} MiB/s), {} extents, {packed} compressed",
+            big.len() >> 20,
+            wrote.as_secs_f64(),
+            (big.len() >> 20) as f64 / wrote.as_secs_f64(),
+            kinds.len()
+        );
+    }
+}
