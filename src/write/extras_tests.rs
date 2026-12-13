@@ -229,10 +229,94 @@ fn long_name(i: usize) -> String {
     format!("L{i:03}{}", "x".repeat(245))
 }
 
+fn overwrite(v: &Btrfs, path: &str, data: &[u8]) -> Result<()> {
+    w(v).overwrite(
+        find(v, path)?,
+        &mut &data[..],
+        data.len() as u64,
+        &NewTimes::default(),
+        &mut |_| ControlFlow::Continue(()),
+    )
+}
+
+/// Words that compress well, from a small generator.
+fn text(n: usize, seed: u64) -> Vec<u8> {
+    const WORDS: [&[u8]; 7] = [
+        b"alpha ",
+        b"beta ",
+        b"gamma ",
+        b"delta ",
+        b"disk atlas ",
+        b"btrfs ",
+        b"compress ",
+    ];
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut out = Vec::with_capacity(n + 16);
+    while out.len() < n {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        out.extend_from_slice(WORDS[(x % 7) as usize]);
+    }
+    out.truncate(n);
+    out
+}
+
+/// Bytes that do not compress.
+fn noise(n: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .collect()
+}
+
+/// Compressed writes with the property `prop` on a folder: files of the sizes
+/// that matter (inline, one sector, a piece, a piece and a byte, several
+/// pieces, noise), an overwrite, inheritance by a folder and a link, and the
+/// property turned off and on.
+fn compressed(name: &'static str, prop: &'static [u8]) -> Extra {
+    Extra {
+        name,
+        setup: vec![
+            step(|v| folder(v, "d")),
+            step(move |v| set(v, "d", "btrfs.compression", prop)),
+            step(|v| file(v, "bystander", b"stays")),
+        ],
+        steps: vec![
+            step(|v| file(v, "d/tiny", b"ab")),
+            step(|v| file(v, "d/inline", &text(1500, 1))),
+            step(|v| file(v, "d/sector", &text(4096, 2))),
+            step(|v| file(v, "d/five", &text(5000, 3))),
+            step(|v| file(v, "d/piece", &text(131_072, 4))),
+            step(|v| file(v, "d/plus", &text(131_073, 5))),
+            step(|v| file(v, "d/many", &text(300_000, 6))),
+            step(|v| file(v, "d/noise", &noise(100_000, 7))),
+            step(|v| folder(v, "d/sub")),
+            step(|v| file(v, "d/sub/x", &text(20_000, 8))),
+            step(|v| symlink(v, "d/ln", "tiny")),
+            step(|v| overwrite(v, "d/five", &text(70_000, 9))),
+            step(|v| overwrite(v, "d/many", &noise(5000, 10))),
+            step(|v| set(v, "d", "btrfs.compression", b"none")),
+            step(|v| file(v, "d/off", &text(50_000, 11))),
+            step(|v| set(v, "d", "btrfs.compression", b"")),
+            step(|v| unset(v, "d/sub", "btrfs.compression")),
+            step(|v| overwrite(v, "d/sub/x", &text(33_000, 12))),
+        ],
+    }
+}
+
 fn extras() -> Vec<Extra> {
     let big = vec![0x5Au8; 3000];
     let near_cap = vec![0xA5u8; 12_000];
     vec![
+        compressed("compress-zstd", b"zstd:5"),
+        compressed("compress-zlib", b"zlib"),
+        compressed("compress-lzo", b"lzo"),
         Extra {
             name: "xattr",
             setup: vec![
@@ -526,7 +610,7 @@ fn attributes_are_set_replaced_listed_and_removed() {
             "{bad:?}"
         );
     }
-    for property in ["btrfs.compression", "btrfs.anything"] {
+    for property in ["btrfs.anything", "btrfs.property"] {
         assert!(matches!(
             set(&v, "a", property, b"zstd"),
             Err(Error::Unsupported(_))

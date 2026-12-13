@@ -18,6 +18,7 @@ use super::super::inode::FIRST_INO;
 use super::super::tree::{Key, ROOT_ITEM, Trees};
 use super::super::{Loc, Shared, open_trees, read_view, unsupported};
 use super::commit::RawSuper;
+use super::compress;
 use super::fsck;
 use super::links;
 use super::ops::{
@@ -98,6 +99,15 @@ fn from_times(times: &NewTimes) -> Fresh {
         created: times.created,
         modified: times.modified,
     }
+}
+
+/// The algorithm data written to `ino` is compressed with, if any.
+fn algo_of(tx: &Tx, root: u64, ino: u64, flags: u64) -> Result<Option<compress::Algo>> {
+    if flags & compress::COMPRESS == 0 {
+        return Ok(None);
+    }
+    let value = xattr::get(tx, root, ino, compress::PROPERTY)?;
+    Ok(compress::algo_for(flags, value.as_deref()))
 }
 
 impl Writer {
@@ -226,7 +236,8 @@ impl Writer {
             let ino = make(tx, dir.root, dir.ino, name, Kind::File, with, *last, now())?;
             *last = ino;
             let flags = load_inode(tx, dir.root, ino)?.flags();
-            let written = write_data(tx, &*self.target, flags, data, len, progress)?;
+            let algo = algo_of(tx, dir.root, ino, flags)?;
+            let written = write_data(tx, &*self.target, flags, algo, data, len, progress)?;
             attach(tx, dir.root, ino, written)?;
             Ok(ino)
         })?;
@@ -400,7 +411,8 @@ impl FileSystemWrite for Writer {
             }
             ops::must_be_changeable(&inode)?;
             // The new data first: the old extents stay until the commit.
-            let written = write_data(tx, &*self.target, inode.flags(), data, len, progress)?;
+            let algo = algo_of(tx, at.root, at.ino, inode.flags())?;
+            let written = write_data(tx, &*self.target, inode.flags(), algo, data, len, progress)?;
             drop_data(tx, at.root, at.ino)?;
             attach(tx, at.root, at.ino, written)?;
             let when = now();

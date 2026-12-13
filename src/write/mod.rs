@@ -7,12 +7,14 @@
 
 pub(crate) mod check;
 mod commit;
+mod compress;
 #[cfg(test)]
 mod extras_tests;
 #[cfg(test)]
 mod fs_tests;
 mod links;
 mod ops;
+mod packed;
 mod share;
 mod tx;
 mod volume;

@@ -16,9 +16,10 @@ use super::super::crc::name_hash;
 use super::super::inode::{FT_XATTR, xattr_recs};
 use super::super::tree::{HEADER, ITEM, Key, XATTR_ITEM};
 use super::super::unsupported;
+use super::compress::{COMPRESS, PROPERTY, Property, parse_property};
 use super::ops::{
-    InodeItem, NAME_MAX, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, load_inode, must_be_changeable,
-    reserve_for, store_inode, writable_subvolume,
+    InodeItem, NAME_MAX, NOCOMPRESS, NODATACOW, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, load_inode,
+    must_be_changeable, reserve_for, store_inode, writable_subvolume,
 };
 use super::tx::Tx;
 use atlas_fs_core::error::{Error, Result};
@@ -94,12 +95,30 @@ fn check_name(name: &str, inode: &InodeItem, value: Option<&[u8]>) -> Result<()>
     if name.bytes().any(|b| b == 0) {
         return invalid("an attribute name holds a zero byte");
     }
+    let kind = inode.mode() & S_IFMT;
+    if name == PROPERTY {
+        if kind != S_IFREG && kind != S_IFDIR {
+            return Err(unsupported("compression is set on files and folders only"));
+        }
+        if let Some(v) = value {
+            if parse_property(v).is_none() {
+                return Err(unsupported(
+                    "a compression value other than zlib, zstd, lzo, no, none or empty",
+                ));
+            }
+            if inode.flags() & NODATACOW != 0 && parse_property(v) != Some(Property::Clear) {
+                return Err(unsupported(
+                    "compression on a file or folder with no copy on write (chattr +C)",
+                ));
+            }
+        }
+        return Ok(());
+    }
     if name.starts_with("btrfs.") {
         return Err(unsupported(
-            "the btrfs.* attributes (compression and other properties) are not written yet",
+            "the btrfs.* attributes other than compression are not written",
         ));
     }
-    let kind = inode.mode() & S_IFMT;
     let has_suffix = |prefix: &str| name.len() > prefix.len() && name.starts_with(prefix);
     if has_suffix("user.") {
         if kind != S_IFREG && kind != S_IFDIR {
@@ -158,6 +177,21 @@ pub(crate) fn set(
             }
         }
     }
+    let property = (name == PROPERTY).then(|| parse_property(value)).flatten();
+    if property == Some(Property::Clear) {
+        // An empty value takes the property away, as the kernel does: the
+        // attribute goes (when there is one) and so do both flags.
+        if existing.is_some() {
+            if kept.is_empty() {
+                tx.delete(root, key)?;
+            } else {
+                tx.update(root, key, &kept)?;
+            }
+        }
+        inode.set_flags(inode.flags() & !(COMPRESS | NOCOMPRESS));
+        inode.touch(generation, now);
+        return store_inode(tx, root, ino, &inode);
+    }
     kept.extend_from_slice(&rec(generation, name.as_bytes(), value));
     if kept.len() > most.saturating_add(REC_HEAD) {
         return Err(unsupported(
@@ -168,6 +202,14 @@ pub(crate) fn set(
         tx.update(root, key, &kept)?;
     } else {
         tx.insert(root, key, &kept)?;
+    }
+    match property {
+        Some(Property::On(a)) => {
+            inode.set_flags((inode.flags() | COMPRESS) & !NOCOMPRESS);
+            tx.incompat |= a.incompat();
+        }
+        Some(Property::Off) => inode.set_flags((inode.flags() | NOCOMPRESS) & !COMPRESS),
+        _ => {}
     }
     inode.touch(generation, now);
     store_inode(tx, root, ino, &inode)
@@ -201,6 +243,50 @@ pub(crate) fn remove(tx: &mut Tx, root: u64, ino: u64, name: &str, now: Timestam
     } else {
         tx.update(root, key, &kept)?;
     }
+    if name == PROPERTY {
+        // The kernel clears both flags with the property.
+        inode.set_flags(inode.flags() & !(COMPRESS | NOCOMPRESS));
+    }
     inode.touch(tx.txn.generation(), now);
     store_inode(tx, root, ino, &inode)
+}
+
+/// The value of the attribute `name` of `ino`, if it has one.
+pub(crate) fn get(tx: &Tx, root: u64, ino: u64, name: &str) -> Result<Option<Vec<u8>>> {
+    let Some(data) = tx.get(root, key_of(ino, name.as_bytes()))? else {
+        return Ok(None);
+    };
+    for r in xattr_recs(&data) {
+        let r = r?;
+        if r.name == name.as_bytes() {
+            return Ok(Some(r.value.to_vec()));
+        }
+    }
+    Ok(None)
+}
+
+/// Gives the new inode `ino` the compression attribute of its COMPRESS parent
+/// `parent_flags`/`parent_value`, without the level, as the kernel does for
+/// files and folders.
+pub(crate) fn inherit_compression(
+    tx: &mut Tx,
+    root: u64,
+    ino: u64,
+    parent_flags: u64,
+    parent_value: Option<&[u8]>,
+) -> Result<()> {
+    if parent_flags & COMPRESS == 0 || parent_flags & NOCOMPRESS != 0 {
+        return Ok(());
+    }
+    if let Some(Property::On(a)) = parent_value.and_then(parse_property) {
+        let generation = tx.txn.generation();
+        let key = key_of(ino, PROPERTY.as_bytes());
+        tx.insert(
+            root,
+            key,
+            &rec(generation, PROPERTY.as_bytes(), a.name().as_bytes()),
+        )?;
+        tx.incompat |= a.incompat();
+    }
+    Ok(())
 }

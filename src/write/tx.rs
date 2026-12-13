@@ -25,6 +25,9 @@ use atlas_fs_core::io::block::BlockTarget;
 pub(crate) struct Tx {
     pub txn: Txn<Space>,
     pub roots: Roots,
+    /// Incompat bits the superblock must carry after this transaction (the
+    /// first zstd or LZO data or attribute); never cleared.
+    pub incompat: u64,
 }
 
 impl Tx {
@@ -32,7 +35,11 @@ impl Tx {
         let roots = Roots::load(&trees)?;
         let space = Space::load(&trees, &roots)?;
         let txn = Txn::new(trees, space)?;
-        Ok(Self { txn, roots })
+        Ok(Self {
+            txn,
+            roots,
+            incompat: 0,
+        })
     }
 
     pub fn get(&self, tree: u64, key: Key) -> Result<Option<Vec<u8>>> {
@@ -154,6 +161,7 @@ impl Tx {
             chunk_root_moved: chunk_root.bytenr != mounted.chunk_root.bytenr,
             bytes_used: self.txn.alloc.bytes_used(),
             device_used: self.txn.alloc.device_used(),
+            incompat: mounted.incompat | self.incompat,
         };
         self.txn.write_out(target)?;
         target.flush()?;

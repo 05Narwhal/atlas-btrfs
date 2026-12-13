@@ -10,8 +10,9 @@
 //! one.
 //!
 //! Only fields in the superblock's first 512 bytes change (the checksum, the
-//! generation, the root and chunk root pointers, the byte counts and the
-//! device item), so a superblock write torn between sectors still reads as
+//! generation, the root and chunk root pointers, the byte counts, the device
+//! item and, when the first compressed extent or attribute of an algorithm is
+//! written, its incompat bit), so a superblock write torn between sectors still reads as
 //! wholly old or wholly new. The kernel also moves `uuid_tree_generation` and
 //! one backup-roots slot, both in later sectors; both are hints, and a stale
 //! `uuid_tree_generation` only makes the next mount look the UUID tree over.
@@ -29,6 +30,7 @@ const AT_ROOT: usize = 0x50;
 const AT_CHUNK_ROOT: usize = 0x58;
 const AT_LOG_ROOT: usize = 0x60;
 const AT_BYTES_USED: usize = 0x78;
+const AT_INCOMPAT: usize = 0xBC;
 const AT_NUM_DEVICES: usize = 0x88;
 const AT_CHUNK_ROOT_GENERATION: usize = 0xA4;
 const AT_ROOT_LEVEL: usize = 0xC6;
@@ -48,6 +50,8 @@ pub(crate) struct Commit {
     pub chunk_root_moved: bool,
     pub bytes_used: u64,
     pub device_used: u64,
+    /// The incompat bits the volume has after the commit (never fewer).
+    pub incompat: u64,
 }
 
 /// The first superblock copy as it is on the medium.
@@ -127,6 +131,8 @@ impl RawSuper {
             AT_DEVICE_USED,
             &commit.device_used.to_le_bytes(),
         )?;
+        let incompat = le64(&self.buf, AT_INCOMPAT)? | commit.incompat;
+        put(&mut self.buf, AT_INCOMPAT, &incompat.to_le_bytes())?;
         let csum = Superblock::parse(&read_back, SB_OFFSETS[0])?.csum;
         let len = u64::try_from(SB_SIZE).unwrap_or(4096);
         let mut first = None;

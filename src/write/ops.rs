@@ -21,11 +21,14 @@ use super::super::crc::name_hash;
 use super::super::inode::{FIRST_INO, dir_recs};
 use super::super::tree::{DIR_INDEX, DIR_ITEM, EXTENT_DATA, INODE_ITEM, Key, ROOT_ITEM};
 use super::super::{invalid, limit, other};
+use super::compress::{Algo, COMPRESS, PROPERTY, pack_inline};
 use super::dataref::{DataRef, add_data_ref, drop_data_ref};
 use super::links;
 use super::node::key_bytes;
+use super::packed::write_packed;
 use super::roots::{FS_TREE_ID, ROOT_TREE_ID};
 use super::tx::Tx;
+use super::xattr;
 use atlas_fs_core::error::{Error, Result};
 use atlas_fs_core::fs::Timestamp;
 use atlas_fs_core::io::block::BlockTarget;
@@ -57,11 +60,11 @@ pub(crate) const S_IFLNK: u32 = 0o120_000;
 
 pub(crate) const NAME_MAX: usize = 255;
 /// The largest file kept in its extent item (the mount default).
-const MAX_INLINE: u64 = 2048;
+pub(super) const MAX_INLINE: u64 = 2048;
 /// The largest data extent written.
-const MAX_EXTENT: u64 = 32 << 20;
+pub(super) const MAX_EXTENT: u64 = 32 << 20;
 /// Bytes moved from the source to the volume at a time.
-const IO_CHUNK: u64 = 4 << 20;
+pub(super) const IO_CHUNK: u64 = 4 << 20;
 /// The most extents, names or items of one operation.
 pub(crate) const MAX_ITEMS: usize = 1 << 22;
 /// Bytes of a file extent item that points at an extent.
@@ -151,6 +154,9 @@ impl InodeItem {
     }
     pub fn set_nbytes(&mut self, v: u64) {
         self.put(I_NBYTES, &v.to_le_bytes());
+    }
+    pub fn set_flags(&mut self, v: u64) {
+        self.put(I_FLAGS, &v.to_le_bytes());
     }
     pub fn set_nlink(&mut self, v: u32) {
         self.put(I_NLINK, &v.to_le_bytes());
@@ -539,6 +545,11 @@ pub(crate) fn make(
         }
     }
     let mut flags = parent.flags() & (NODATASUM | NODATACOW | NOCOMPRESS);
+    // A new inode of any kind takes COMPRESS from a COMPRESS parent (and
+    // NOCOMPRESS wins when the parent has both, which the kernel never makes).
+    if flags & NOCOMPRESS == 0 {
+        flags |= parent.flags() & COMPRESS;
+    }
     if kind == Kind::File && flags & NODATACOW != 0 {
         flags |= NODATASUM;
     }
@@ -561,6 +572,10 @@ pub(crate) fn make(
         Kind::Link => links::FT_SYMLINK,
     };
     add_entry(tx, root, dir, name.as_bytes(), ino, ftype, now)?;
+    if kind != Kind::Link && flags & COMPRESS != 0 {
+        let value = xattr::get(tx, root, dir, PROPERTY)?;
+        xattr::inherit_compression(tx, root, ino, flags, value.as_deref())?;
+    }
     Ok(ino)
 }
 
@@ -575,14 +590,16 @@ pub(crate) fn reserve_for(tx: &Tx, data: u64) -> u64 {
 /// File data written to the volume and not yet named by the file's items.
 pub(crate) struct Written {
     /// The file extent items, by file offset.
-    items: Vec<(u64, Vec<u8>)>,
-    /// The data extents: logical address, length, file offset.
-    extents: Vec<(u64, u64, u64)>,
-    nbytes: u64,
-    len: u64,
+    pub(super) items: Vec<(u64, Vec<u8>)>,
+    /// The data extents: logical address, length on the device, file offset.
+    pub(super) extents: Vec<(u64, u64, u64)>,
+    pub(super) nbytes: u64,
+    pub(super) len: u64,
+    /// The incompat bits the volume needs for this data (zstd, LZO).
+    pub(super) incompat: u64,
 }
 
-fn round_up(v: u64, unit: u64) -> Result<u64> {
+pub(super) fn round_up(v: u64, unit: u64) -> Result<u64> {
     v.div_ceil(unit.max(1))
         .checked_mul(unit)
         .ok_or_else(|| other("a length overflows"))
@@ -610,6 +627,13 @@ pub(crate) fn extent_head(generation: u64, ram: u64, kind: u8) -> Vec<u8> {
     out
 }
 
+/// Sets the compression byte of a file extent item made by [`extent_head`].
+pub(super) fn set_compression(item: &mut [u8], code: u8) {
+    if let Some(b) = item.get_mut(16) {
+        *b = code;
+    }
+}
+
 /// Writes `len` bytes from `data` into new space (or keeps them for an inline
 /// item), with their checksums unless `flags` say there are none. The old
 /// data of the file, if any, is not touched, so a cancel or a cut loses
@@ -619,6 +643,7 @@ pub(crate) fn write_data(
     tx: &mut Tx,
     target: &dyn BlockTarget,
     flags: u64,
+    algo: Option<Algo>,
     data: &mut dyn Read,
     len: u64,
     progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
@@ -632,26 +657,54 @@ pub(crate) fn write_data(
         extents: Vec::new(),
         nbytes: 0,
         len,
+        incompat: 0,
     };
     if len == 0 {
         return Ok(out);
     }
-    if len <= MAX_INLINE && len < sector {
+    let sector_bytes = usize::try_from(sector).map_err(|_| other("sector size"))?;
+    // A file of up to one sector may be an inline extent, compressed or not.
+    let mut small;
+    let mut data = data;
+    if len <= sector {
         let size = usize::try_from(len).map_err(|_| other("inline length"))?;
-        let mut item = extent_head(generation, len, 0);
-        let head = item.len();
-        item.resize(head.saturating_add(size), 0);
-        read_exactly(data, item.get_mut(head..).unwrap_or_default())?;
-        out.items.push((0, item));
-        out.nbytes = len;
-        if progress(len).is_break() {
-            return Err(Error::Cancelled);
+        let mut bytes = vec![0u8; size];
+        read_exactly(data, &mut bytes)?;
+        let packed = match algo {
+            Some(a) => pack_inline(a, &bytes, sector_bytes)?.map(|p| (a, p)),
+            None => None,
+        };
+        let inline = if let Some((a, p)) = packed {
+            let mut item = extent_head(generation, len, 0);
+            set_compression(&mut item, a.code());
+            item.extend_from_slice(&p);
+            out.incompat = a.incompat();
+            Some(item)
+        } else if len <= MAX_INLINE && len < sector {
+            let mut item = extent_head(generation, len, 0);
+            item.extend_from_slice(&bytes);
+            Some(item)
+        } else {
+            None
+        };
+        if let Some(item) = inline {
+            out.items.push((0, item));
+            out.nbytes = len;
+            if progress(len).is_break() {
+                return Err(Error::Cancelled);
+            }
+            return Ok(out);
         }
-        return Ok(out);
+        small = std::io::Cursor::new(bytes);
+        data = &mut small;
     }
     let total = round_up(len, sector)?;
+    if let Some(a) = algo {
+        write_packed(tx, target, flags, a, data, len, &mut out, progress)?;
+        out.nbytes = total;
+        return Ok(out);
+    }
     let csum_len = csum.len();
-    let sector_bytes = usize::try_from(sector).map_err(|_| other("sector size"))?;
     let mut buf = Vec::new();
     let mut at_file = 0u64;
     while at_file < total {
@@ -715,6 +768,7 @@ pub(crate) fn write_data(
 
 /// Names the data in `written` as the data of `ino`, which must have none.
 pub(crate) fn attach(tx: &mut Tx, root: u64, ino: u64, written: Written) -> Result<()> {
+    tx.incompat |= written.incompat;
     for &(at, len, offset) in &written.extents {
         let r = DataRef { root, ino, offset };
         add_data_ref(&mut tx.txn, &mut tx.roots, at, len, r, 1)?;
