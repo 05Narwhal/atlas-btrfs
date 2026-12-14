@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 26.1.1-a
 
+- Licence: MPL-2.0 (was GPL-3.0-or-later). The version moves to 26.1.1-a so the new licence is on crates.io; earlier releases keep theirs.
 Compressed writes: files whose `btrfs.compression` property (or their folder's) names zstd, zlib or LZO are written in compressed extents, with the superblock's incompat bit set by the first zstd or LZO extent or property; `btrfs.compression` can be set and removed. New dependency: `lzokay-native` (MIT).
 
 ## 26.0.3-a
