@@ -76,7 +76,7 @@ Not supported: more than one device, RAID0, RAID5, RAID6 and RAID10 profiles, en
 
 ```toml
 [dependencies]
-atlas-btrfs = "26.0.2-a"
+atlas-btrfs = "26.1.0-a"
 ```
 
 Versions follow `26.MAJOR.MINOR-STAGE`: the year, the major and minor version, and a stage letter (`a` alpha, `b` beta, `s` stable). Cargo treats a stage suffix as a pre-release, so name the version exactly as above.
