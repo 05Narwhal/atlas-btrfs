@@ -17,7 +17,7 @@ authors = ["Julian A. Loy"]
 test-util = []
 
 [dependencies]
-atlas-fs-core = { version = "26.0.3-a", path = "../atlas-fs-core" }
+atlas-fs-core = { version = "26.1.0-a", path = "../atlas-fs-core" }
 # sha256 and blake2b metadata checksums (xxhash64 and crc32c are in-house).
 sha2 = { version = "0.11", default-features = false }
 blake2 = { version = "0.11", default-features = false }
@@ -42,4 +42,4 @@ print_stderr = "warn"
 undocumented_unsafe_blocks = "deny"
 
 [dev-dependencies]
-atlas-fs-core = { version = "26.0.3-a", path = "../atlas-fs-core", features = ["testkit"] }
+atlas-fs-core = { version = "26.1.0-a", path = "../atlas-fs-core", features = ["testkit"] }
